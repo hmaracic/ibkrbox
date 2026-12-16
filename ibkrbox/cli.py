@@ -162,10 +162,13 @@ def run(
             print("\nNothing was sent. Add --execute to send the order.")
             return
         print()
+        box.check_market_open(ib, legs[0][1])
         trade = box.work_order(ib, bag, prices, quantity, acc, timeout, describe)
         filled = box.filled_quantity(trade)
         if not filled:
-            print(f"Nothing filled. Order status: {trade.orderStatus.status}")
+            status = trade.orderStatus.status
+            check = "" if status == "Cancelled" else ". Check it in TWS"
+            print(f"Nothing filled. Order status: {status}{check}")
             return
         average = trade.orderStatus.avgFillPrice
         at = f" at {describe(average)}" if average else ""

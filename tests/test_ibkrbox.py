@@ -1,14 +1,17 @@
-from datetime import date, timedelta
+from datetime import date, datetime, timezone
 from decimal import Decimal as D
 from types import SimpleNamespace as NS
 
 import pytest
 from click.testing import CliRunner
+from ib_async import ContractDetails
 
 from ibkrbox import cli as cli_module
 from ibkrbox import ibkrbox as box
 
 TODAY = date(2026, 11, 17)
+OPEN = datetime(2026, 11, 17, 15, 0, tzinfo=timezone.utc)  # 10:00 in New York
+HOURS = "20261117:0930-20261117:1615;20261118:0930-20261118:1615;20261121:CLOSED"
 
 
 class FakeTrade:
@@ -34,6 +37,7 @@ class FakeIB:
         self.confirm_cancel, self.unknown = confirm_cancel, unknown
         self.orders, self.prices, self.trade = [], [], None
         self.cancelled = self.disconnected = False
+        self.hours, self.slept, self.bag = HOURS, 0, None
 
     def qualifyContracts(self, *contracts):
         for i, c in enumerate(contracts):
@@ -44,7 +48,11 @@ class FakeIB:
         days = ["20261117", "20261218", "20270115", "20270219"]
         return [NS(tradingClass="SPX", exchange="SMART", expirations=days)]
 
+    def reqContractDetails(self, _):
+        return [ContractDetails(timeZoneId="US/Eastern", liquidHours=self.hours)]
+
     def placeOrder(self, contract, order):
+        self.bag = contract
         if self.trade is None or self.trade.order is not order:
             self.orders.append(order)
             self.trade = FakeTrade(contract, order)
@@ -62,8 +70,8 @@ class FakeIB:
         if self.confirm_cancel:
             self.trade.orderStatus.status = "Cancelled"
 
-    def sleep(self, _):
-        pass
+    def sleep(self, seconds):
+        self.slept += seconds
 
     def disconnect(self):
         self.disconnected = True
@@ -72,6 +80,7 @@ class FakeIB:
 @pytest.fixture(autouse=True)
 def fixed_day(monkeypatch):
     monkeypatch.setattr(box, "today", lambda: TODAY)
+    monkeypatch.setattr(box, "now", lambda: OPEN)
 
 
 def run(monkeypatch, args, ib=None):
@@ -268,6 +277,73 @@ def test_legs(monkeypatch):
         ]  # fmt: skip
 
 
+@pytest.mark.parametrize(
+    "short, es, actions, price",
+    [
+        ("--short ", "", "SELL BUY BUY SELL", "-496.15"),
+        ("", "", "BUY SELL SELL BUY", "496.15"),
+        ("--short ", "--es ", "SELL BUY BUY SELL", "-496.15"),
+        ("", "--es ", "BUY SELL SELL BUY", "496.15"),
+    ],
+)
+def test_the_whole_order_that_reaches_tws(monkeypatch, short, es, actions, price):
+    args = "--s1 6500 --s2 7000 -e 20270115 -l 496.15 -q 3 --acc U123 -t 7 --execute "
+    ib = FakeIB()
+    asked = []
+    qualify = ib.qualifyContracts
+    ib.qualifyContracts = lambda *c: asked.extend(c) or qualify(*c)
+    result, ib = run(monkeypatch, args + short + es, ib)
+    assert result.exit_code == 0, result.output
+
+    (order,) = ib.orders
+    # A box is always bought; its sign and legs make it a loan or a deposit.
+    assert (order.action, order.orderType, order.tif) == ("BUY", "LMT", "DAY")
+    assert str(order.lmtPrice) == price
+    assert (order.totalQuantity, order.account) == (3, "U123")
+    assert ib.slept == 7 + 1  # 7s at the price, 1s after the cancel
+
+    names = ("ES", "EW", "CME", "FOP") if es else ("SPX", "SPX", "SMART", "OPT")
+    assert {(o.symbol, o.tradingClass, o.exchange, o.secType) for o in asked} == {names}
+    assert {o.lastTradeDateOrContractMonth for o in asked} == {"20270115"}
+    assert (ib.bag.symbol, ib.bag.secType, ib.bag.currency) == (names[0], "BAG", "USD")
+    assert [leg.action for leg in ib.bag.comboLegs] == actions.split()
+    assert [leg.conId for leg in ib.bag.comboLegs] == [o.conId for o in asked]
+
+    # What the legs pay at expiry, at any index level, is what was promised.
+    multiplier = 50 if es else 100
+    for index in range(0, 20001, 250):
+        pays = 0
+        for leg, o in zip(ib.bag.comboLegs, asked):
+            value = max(0, index - o.strike if o.right == "C" else o.strike - index)
+            pays += value if leg.action == "BUY" else -value
+        assert pays * multiplier * 3 == (-1 if short else 1) * 500 * multiplier * 3
+    cash, owed = 496.15 * multiplier * 3, 500 * multiplier * 3
+    verbs = ("Borrow", "repay") if short else ("Lend", "receive")
+    assert f"{verbs[0]} {cash:,.2f}, {verbs[1]} {owed:,.2f}" in result.output
+
+
+@pytest.mark.parametrize(
+    "utc, opens",
+    [
+        ((2026, 11, 17, 14, 29), "opens"),  # a minute before it opens
+        ((2026, 11, 17, 21, 15), "opens"),  # 16:15, just closed
+        ((2026, 11, 21, 15, 0), ""),  # Saturday, and no later hours sent
+    ],
+)
+def test_nothing_is_sent_while_the_market_is_closed(monkeypatch, utc, opens):
+    monkeypatch.setattr(box, "now", lambda: datetime(*utc, tzinfo=timezone.utc))
+    result, ib = run(monkeypatch, REAL + " --execute")
+    assert result.exit_code == 1 and "market is closed" in result.output
+    assert opens in result.output and not ib.prices
+
+
+def test_nothing_is_sent_without_trading_hours(monkeypatch):
+    ib = FakeIB()
+    ib.hours = ""
+    result, ib = run(monkeypatch, REAL + " --execute", ib)
+    assert result.exit_code == 1 and not ib.prices
+
+
 # -- command line ----------------------------------------------------------
 
 
@@ -316,6 +392,11 @@ def test_mistakes_are_refused_before_any_order(monkeypatch, args, message):
 def test_unknown_strike_is_named(monkeypatch):
     result, ib = run(monkeypatch, REAL + " --execute", FakeIB(unknown=(6500,)))
     assert "6500C, 6500P" in result.output and not ib.prices
+
+
+def test_amount_sets_the_width_by_contract_size():
+    assert box.width_from_amount(50000) == 500
+    assert box.width_from_amount(50000, is_future=True) == 1000
 
 
 def test_strikes_match_the_amount(monkeypatch):

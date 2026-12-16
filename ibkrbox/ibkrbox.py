@@ -11,7 +11,7 @@ import io
 import math
 import re
 import urllib.request
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from decimal import ROUND_FLOOR, Decimal
 from zoneinfo import ZoneInfo
 
@@ -51,9 +51,13 @@ class BoxError(Exception):
 # --------------------------------------------------------------------------
 
 
+def now():
+    return datetime.now(timezone.utc)
+
+
 def today():
     """Today's date where the options trade, not where this computer is."""
-    return datetime.now(ZoneInfo("America/New_York")).date()
+    return now().astimezone(ZoneInfo("America/New_York")).date()
 
 
 def parse_expiry(expiry):
@@ -179,12 +183,12 @@ def interpolate(curve, days):
 
 def get_rate(days):
     """Treasury yield for this many days, in percent."""
-    now = today()
-    previous = date(now.year - (now.month == 1), (now.month - 2) % 12 + 1, 1)
+    day = today()
+    previous = date(day.year - (day.month == 1), (day.month - 2) % 12 + 1, 1)
     try:
         # Early in a month the new file can still be empty.
-        for day in (now, previous):
-            curve = parse_treasury_csv(download_treasury(day.strftime("%Y%m")))
+        for month in (day, previous):
+            curve = parse_treasury_csv(download_treasury(month.strftime("%Y%m")))
             if curve:
                 return interpolate(curve, days)
     except (OSError, ValueError, KeyError) as error:
@@ -329,6 +333,22 @@ def build_box(ib, expiry, strike1, strike2, short=False, is_future=False):
         comboLegs=legs,
     )
     return bag, list(zip(actions, options))
+
+
+def check_market_open(ib, option):
+    """Refuse to start while the market is closed.
+
+    TWS would hold the order, and the price would walk to its worst without
+    anyone seeing it."""
+    details = ib.reqContractDetails(option)
+    sessions = details[0].liquidSessions() if details else []
+    if not sessions:
+        raise BoxError("IBKR sent no trading hours, so nothing was sent")
+    if any(s.start <= now() < s.end for s in sessions):
+        return
+    opens = min((s.start for s in sessions if s.start > now()), default=None)
+    when = f" It opens {opens.astimezone():%a %d %b %H:%M %Z}." if opens else ""
+    raise BoxError(f"the market is closed, so nothing was sent.{when}")
 
 
 def filled_quantity(trade):

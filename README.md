@@ -56,7 +56,7 @@ This starts at 4.50% and goes to 4.75% at most. When lending, it goes down to 4.
 Without `--rate` or `--limit`, the rate is the Treasury yield for that term plus 0.30. That is a rough guide: check it against recent trades.
 
 ## Safety checks
-The tool refuses a price that implies more than 15% a year, an offset over 5% of the price, and an offset that moves the rate by more than 1 percentage point.
+The tool does not send orders outside regular trading hours, because the price would give way with nobody there to fill it. It also refuses a price that implies more than 15% a year, an offset over 5% of the price, and an offset that moves the rate by more than 1 percentage point.
 
 With `--execute` it keeps a single order and changes its price, so two orders are never live at once. If TWS does not confirm the final cancel, it says so: check TWS before trying again.
 
