@@ -44,6 +44,12 @@ ibkrbox --short --s1 7000 --s2 8000 -e 20270319 -l 989 --offset 0.5
 ```
 This starts at 989.00 and gives way to 988.50 at most.
 
+### 4. Borrow, starting from a rate and giving way by a rate
+```code
+ibkrbox --short --s1 7000 --s2 8000 -e 20270319 --rate 4.5 --rate-offset 0.25
+```
+This starts at 4.50% and goes to 4.75% at most. When lending, it goes down to 4.25% instead. `--rate-offset` also works with `--limit`, and with the automatic Treasury rate. The price moves 0.05 at a time, so long terms take many steps: the summary shows how many and how long that can take.
+
 ## How rates are calculated
 `price = width / (1 + rate) ^ (days / 365)`, where `days` are calendar days from today (in New York) to expiry. This is the EU APR convention, before commissions. The simple, non-compounded rate is shown next to it for comparison with sites that use that.
 

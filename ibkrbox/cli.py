@@ -1,4 +1,5 @@
 import logging
+import math
 
 import click
 import click_log
@@ -52,6 +53,12 @@ CONTEXT_SETTINGS = dict(
     type=float,
 )
 @click.option(
+    "--rate-offset",
+    help="same as --offset but in percentage points of rate: 0.25 goes from 4.50% "
+    "to 4.75% when borrowing, to 4.25% when lending",
+    type=click.FloatRange(min=0, max=box.MAX_RATE_SLIPPAGE),
+)
+@click.option(
     "-q",
     "--quantity",
     default=1,
@@ -74,10 +81,12 @@ def cli(**options):
 
 def run(
     ip, port, s1, s2, rate, amount, months, expiry, limit, quantity, short, es,
-    execute, acc, timeout, offset,
+    execute, acc, timeout, offset, rate_offset,
 ):  # fmt: skip
     if limit is not None and rate is not None:
         raise click.UsageError("pass --limit or --rate, not both")
+    if offset is not None and rate_offset is not None:
+        raise click.UsageError("pass --offset or --rate-offset, not both")
     if limit == 0:
         raise click.UsageError("--limit cannot be 0")
     if months is None and expiry is None:
@@ -115,6 +124,10 @@ def run(
                 print(f"Treasury rate {treasury:.2f}% + {box.TREASURY_SPREAD:.2f}")
             limit = box.price_from_rate(rate, width, days)
         limit = -abs(limit) if short else abs(limit)
+        if rate_offset is not None:
+            if rate is None:
+                rate = box.rate_from_price(limit, width, days)
+            offset = box.offset_from_rate(limit, rate, rate_offset, width, days)
         prices = box.price_ladder(limit, offset)
         box.check_prices(prices, width, days)
 
@@ -133,6 +146,8 @@ def run(
         if len(prices) > 1:
             print(f"Start: {describe(prices[0])}")
             print(f"End:   {describe(prices[-1])}")
+            minutes = math.ceil(len(prices) * timeout / 60)
+            print(f"Steps: {len(prices)} prices, {timeout}s each, up to {minutes} min")
         else:
             print(f"Limit: {describe(prices[0])}")
         cash = abs(prices[0]) * multiplier * quantity

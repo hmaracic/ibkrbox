@@ -104,6 +104,17 @@ def price_ladder(limit, offset=None):
     return [start + i * MIN_TICK for i in range(steps + 1)]
 
 
+def offset_from_rate(limit, start_rate, rate_offset, width, days):
+    """The price offset that lets the rate get worse by `rate_offset` points.
+
+    Worse is a higher rate when borrowing (negative limit), a lower one when
+    lending. The last price is rounded so the rate never passes the end rate."""
+    sign = -1 if limit < 0 else 1
+    end_rate = start_rate - sign * rate_offset
+    end = floor_to_tick(sign * price_from_rate(end_rate, width, days))
+    return max(end - floor_to_tick(limit), Decimal(0))
+
+
 def check_prices(prices, width, days):
     """Refuse prices that are almost certainly a mistake."""
     for price in (prices[0], prices[-1]):
@@ -117,9 +128,11 @@ def check_prices(prices, width, days):
             f"price implies {max(rates):.1f}% a year, above the {MAX_RATE:g}% safety "
             "limit. Check the limit price, strikes and expiry"
         )
-    if abs(rates[1] - rates[0]) > MAX_RATE_SLIPPAGE:
+    # The start price can be rounded to a rate up to one tick better than asked.
+    one_tick = abs(rate_from_price(prices[0] + MIN_TICK, width, days) - rates[0])
+    if abs(rates[1] - rates[0]) > MAX_RATE_SLIPPAGE + one_tick:
         raise BoxError(
-            f"--offset would move the rate from {rates[0]:.2f}% to {rates[1]:.2f}%, "
+            f"the offset would move the rate from {rates[0]:.2f}% to {rates[1]:.2f}%, "
             f"more than the {MAX_RATE_SLIPPAGE:g} point safety limit. Use a smaller "
             "offset"
         )

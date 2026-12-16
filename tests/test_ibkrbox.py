@@ -132,6 +132,51 @@ def test_days_are_whole_calendar_days():
         box.days_to("2027-01-15")
 
 
+@pytest.mark.parametrize("days", [14, 28, 92, 365, 1096])
+@pytest.mark.parametrize("width", [100, 500, 1000, 2000])
+@pytest.mark.parametrize("sign", [1, -1])
+def test_rate_offset_reaches_the_end_rate_but_never_passes_it(sign, width, days):
+    for start in (3.0, 4.5, 4.69):
+        for points in (0, 0.1, 0.25, 1.0):
+            limit = sign * box.price_from_rate(start, width, days)
+            offset = box.offset_from_rate(limit, start, points, width, days)
+            prices = box.price_ladder(limit, offset)
+            box.check_prices(prices, width, days)
+            end = start - sign * points
+            last = box.rate_from_price(prices[-1], width, days)
+            beyond = box.rate_from_price(prices[-1] + box.MIN_TICK, width, days)
+            if sign < 0:  # borrowing: rates rise
+                assert last <= end + 1e-9 < beyond + 1e-9
+            else:
+                assert last >= end - 1e-9 > beyond - 1e-9
+
+
+BOX = "--s1 7000 --s2 8000 -e 20270319 --rate-offset 0.25 "
+
+
+@pytest.mark.parametrize(
+    "args, start, end",
+    [
+        ("--short -r 4.5", 4.50, 4.75),
+        ("-r 4.5", 4.50, 4.25),
+        ("--short -l 985.50", 4.46, 4.71),
+        ("--short", 4.80, 5.05),  # Treasury, 4.50 for 4 months, plus 0.30
+        ("", 4.80, 4.55),
+    ],
+)
+def test_rate_offset_works_from_any_starting_point(monkeypatch, args, start, end):
+    monkeypatch.setattr(box, "download_treasury", lambda _: CSV)
+    result, _ = run(monkeypatch, BOX + args)
+    assert result.exit_code == 0, result.output
+    rates = [
+        float(line.split("= ")[1].split("%")[0])
+        for line in result.output.splitlines()
+        if line.startswith(("Start:", "End:"))
+    ]
+    assert rates == pytest.approx([start, end], abs=0.02)
+    assert "Steps: " in result.output
+
+
 # -- Treasury --------------------------------------------------------------
 
 CSV = """Date,"1 Mo","1.5 Month","2 Mo","3 Mo","4 Mo","6 Mo","1 Yr","2 Yr","3 Yr"
@@ -256,6 +301,9 @@ def test_summary_without_offset_shows_one_price(monkeypatch):
         ("--s1 6500 --s2 7000 -m 2 -l 500 --short", "strike width"),
         ("--s1 6500 --s2 7000 -m 2 -l 496.15 --short --offset 5", "safety limit"),
         ("--s1 6500 --s2 7000 -l 496", "--expiry"),
+        ("-a 50000 -m 2 -r 5 --offset 1 --rate-offset 0.2", "not both"),
+        ("-a 50000 -m 2 -r 5 --rate-offset 25", "0<=x<=1"),
+        ("-a 50000 -m 2 -r 5 --rate-offset -0.2", "0<=x<=1"),
         ("-a 50500 -m 2", "multiple of 1000"),
     ],
 )
