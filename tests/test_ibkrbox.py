@@ -1,0 +1,267 @@
+from datetime import date, timedelta
+from decimal import Decimal as D
+from types import SimpleNamespace as NS
+
+import pytest
+from click.testing import CliRunner
+
+from ibkrbox import cli as cli_module
+from ibkrbox import ibkrbox as box
+
+TODAY = date(2026, 11, 17)
+
+
+class FakeTrade:
+    def __init__(self, contract, order):
+        self.contract, self.order = contract, order
+        self.orderStatus = NS(status="Submitted", filled=D(0), avgFillPrice=None)
+
+    def filled(self):
+        return self.orderStatus.filled
+
+    def isDone(self):
+        return self.orderStatus.status in ("Filled", "Cancelled", "Inactive")
+
+    def isUncertain(self):
+        return self.orderStatus.status == "Disconnected"
+
+
+class FakeIB:
+    """Keeps at most what TWS would: orders by id, each with its price history."""
+
+    def __init__(self, fill_at=None, fills=None, confirm_cancel=True, unknown=()):
+        self.fill_at, self.fills = fill_at, fills
+        self.confirm_cancel, self.unknown = confirm_cancel, unknown
+        self.orders, self.prices, self.trade = [], [], None
+        self.cancelled = self.disconnected = False
+
+    def qualifyContracts(self, *contracts):
+        for i, c in enumerate(contracts):
+            c.conId = i + 1
+        return [None if c.strike in self.unknown else c for c in contracts]
+
+    def reqSecDefOptParams(self, *_):
+        days = ["20261117", "20261218", "20270115", "20270219"]
+        return [NS(tradingClass="SPX", exchange="SMART", expirations=days)]
+
+    def placeOrder(self, contract, order):
+        if self.trade is None or self.trade.order is not order:
+            self.orders.append(order)
+            self.trade = FakeTrade(contract, order)
+        self.prices.append(order.lmtPrice)
+        if self.fill_at is not None and order.lmtPrice >= self.fill_at:
+            status = self.trade.orderStatus
+            status.filled = D(self.fills or order.totalQuantity)
+            status.avgFillPrice = order.lmtPrice
+            if status.filled == order.totalQuantity:
+                status.status = "Filled"
+        return self.trade
+
+    def cancelOrder(self, order):
+        self.cancelled = True
+        if self.confirm_cancel:
+            self.trade.orderStatus.status = "Cancelled"
+
+    def sleep(self, _):
+        pass
+
+    def disconnect(self):
+        self.disconnected = True
+
+
+@pytest.fixture(autouse=True)
+def fixed_day(monkeypatch):
+    monkeypatch.setattr(box, "today", lambda: TODAY)
+
+
+def run(monkeypatch, args, ib=None):
+    ib = ib or FakeIB()
+    monkeypatch.setattr(box, "get_ib", lambda *_: ib)
+    return CliRunner().invoke(cli_module.cli, args.split()), ib
+
+
+REAL = "-a 50000 -m 2 --short --s1 6500 --s2 7000 -l -496.15 --offset 0.25 -t 240"
+
+
+# -- prices ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("sign", [1, -1])
+@pytest.mark.parametrize("offset", [None, 0, 0.05, 0.25, 0.5, 1.0, 2.5])
+def test_ladder_never_passes_the_offset(sign, offset):
+    for ticks in range(9000, 19900, 7):
+        limit = D(sign * ticks) * box.MIN_TICK
+        prices = box.price_ladder(limit, offset)
+        assert prices[0] == limit
+        assert prices[-1] == limit + D(str(offset or 0))
+        assert all(b - a == box.MIN_TICK for a, b in zip(prices, prices[1:]))
+
+
+def test_uneven_offset_and_limit_never_round_to_a_worse_price():
+    assert box.price_ladder(-988.32, 0.12) == [D("-988.35"), D("-988.30"), D("-988.25")]
+    assert box.price_ladder(988.32) == [D("988.30")]
+
+
+@pytest.mark.parametrize("limit", [-476.1, 476.1])
+@pytest.mark.parametrize("offset", [50, -0.5])
+def test_unreasonable_offsets_are_refused(limit, offset):
+    with pytest.raises(box.BoxError):
+        box.price_ladder(limit, offset)
+
+
+# -- rates -----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("days", [28, 59, 91, 182, 365, 731, 1826])
+def test_rate_and_price_are_inverse(days):
+    price = box.price_from_rate(5.0, 1000, days)
+    assert box.rate_from_price(price, 1000, days) == pytest.approx(5.0)
+
+
+def test_known_rates():
+    assert box.rate_from_price(-496.15, 500, 59) == pytest.approx(4.90, abs=0.005)
+    assert box.simple_rate_from_price(-496.15, 500, 59) == pytest.approx(4.80, abs=0.005)
+    assert box.price_from_rate(5.0, 1000, 365) == pytest.approx(952.381, abs=0.001)
+
+
+def test_days_are_whole_calendar_days():
+    assert box.days_to("20270115") == 59
+    with pytest.raises(box.BoxError):
+        box.days_to("20261117")
+    with pytest.raises(box.BoxError):
+        box.days_to("2027-01-15")
+
+
+# -- Treasury --------------------------------------------------------------
+
+CSV = """Date,"1 Mo","1.5 Month","2 Mo","3 Mo","4 Mo","6 Mo","1 Yr","2 Yr","3 Yr"
+12/15/2026,4.30,4.34,4.39,4.39,4.49,4.58,4.67,4.67,4.66
+12/16/2026,4.30,4.34,4.40,4.39,4.50,4.58,4.69,4.71,4.70
+"""
+
+
+def test_treasury_columns_are_read_by_name_and_newest_row_wins():
+    curve = box.parse_treasury_csv(CSV)
+    assert len(curve) == 9
+    assert box.interpolate(curve, 365) == pytest.approx(4.69)
+    assert box.interpolate(curve, 547.5) == pytest.approx(4.70)
+    assert box.interpolate(curve, 1) == 4.30
+    assert box.interpolate(curve, 9999) == 4.70
+
+
+def test_treasury_uses_last_month_when_this_one_is_empty(monkeypatch):
+    asked = []
+
+    def download(month):
+        asked.append(month)
+        return CSV if month == "202612" else CSV.splitlines()[0]
+
+    monkeypatch.setattr(box, "today", lambda: date(2027, 1, 1))
+    monkeypatch.setattr(box, "download_treasury", download)
+    assert box.get_rate(365) == pytest.approx(4.69)
+    assert asked == ["202701", "202612"]
+
+
+# -- orders ----------------------------------------------------------------
+
+
+def test_one_order_is_walked_and_then_cancelled(monkeypatch):
+    result, ib = run(monkeypatch, REAL + " --execute")
+    assert result.exit_code == 0, result.output
+    assert len(ib.orders) == 1
+    assert [str(p) for p in ib.prices] == [
+        "-496.15", "-496.10", "-496.05", "-496.00", "-495.95", "-495.90",
+    ]  # fmt: skip
+    assert ib.cancelled and ib.disconnected
+    assert "Nothing filled" in result.output
+
+
+def test_without_offset_only_one_price_is_tried(monkeypatch):
+    args = REAL.replace("--offset 0.25", "--execute")
+    assert run(monkeypatch, args)[1].prices == [D("-496.15")]
+
+
+def test_stops_when_filled(monkeypatch):
+    result, ib = run(monkeypatch, REAL + " --execute", FakeIB(fill_at=D("-496.05")))
+    assert ib.prices[-1] == D("-496.05") and not ib.cancelled
+    assert "Filled 1 of 1 at -496.05" in result.output
+
+
+def test_partial_fill_is_reported(monkeypatch):
+    ib = FakeIB(fill_at=D("-496.05"), fills=1)
+    result, ib = run(monkeypatch, REAL + " -q 3 --execute", ib)
+    assert len(ib.orders) == 1 and ib.orders[0].totalQuantity == 3
+    assert ib.cancelled and "Filled 1 of 3" in result.output
+
+
+def test_unconfirmed_cancel_is_an_error(monkeypatch):
+    ib = FakeIB(confirm_cancel=False)
+    result, ib = run(monkeypatch, REAL + " --execute", ib)
+    assert result.exit_code == 1 and "MAY STILL BE LIVE" in result.output
+
+
+def test_ctrl_c_cancels(monkeypatch):
+    ib = FakeIB()
+    naps = []
+
+    def sleep(_):
+        naps.append(1)
+        if len(naps) == 1:
+            raise KeyboardInterrupt
+
+    ib.sleep = sleep
+    run(monkeypatch, REAL + " --execute", ib)
+    assert ib.cancelled
+
+
+def test_legs(monkeypatch):
+    for short, actions in ((True, "SELL BUY BUY SELL"), (False, "BUY SELL SELL BUY")):
+        bag, legs = box.build_box(FakeIB(), "20270115", 6500, 7000, short)
+        assert [leg.action for leg in bag.comboLegs] == actions.split()
+        assert [(o.strike, o.right) for _, o in legs] == [
+            (6500, "C"), (6500, "P"), (7000, "C"), (7000, "P"),
+        ]  # fmt: skip
+
+
+# -- command line ----------------------------------------------------------
+
+
+def test_preview_sends_nothing_and_shows_the_rate(monkeypatch):
+    result, ib = run(monkeypatch, REAL)
+    assert result.exit_code == 0, result.output
+    assert not ib.prices
+    assert "20270115, 59 days" in result.output
+    assert "4.90% APR (4.80% simple)" in result.output
+    assert "At worst: -495.90 = 5.23% APR" in result.output
+    assert "Borrow 49,615.00 (at worst 49,590.00), repay 50,000.00" in result.output
+
+
+@pytest.mark.parametrize(
+    "args, message",
+    [
+        ("--s1 6500 --s2 7000 -m 2 -l 496 -r 5", "not both"),
+        ("--s1 6500 --s2 7000 -m 2 -a 100000 -l 496", "do not match"),
+        ("--s1 7000 --s2 6500 -m 2 -l 496", "lower"),
+        ("--s1 6000 --s2 7000 -m 2 -l 496.15 --short", "safety limit"),
+        ("--s1 6500 --s2 7000 -m 2 -l 500 --short", "strike width"),
+        ("--s1 6500 --s2 7000 -m 2 -l 496.15 --short --offset 5", "safety limit"),
+        ("--s1 6500 --s2 7000 -l 496", "--expiry"),
+        ("-a 50500 -m 2", "multiple of 1000"),
+    ],
+)
+def test_mistakes_are_refused_before_any_order(monkeypatch, args, message):
+    result, ib = run(monkeypatch, args + " --execute")
+    assert result.exit_code != 0 and message in result.output
+    assert not ib.prices
+
+
+def test_unknown_strike_is_named(monkeypatch):
+    result, ib = run(monkeypatch, REAL + " --execute", FakeIB(unknown=(6500,)))
+    assert "6500C, 6500P" in result.output and not ib.prices
+
+
+def test_strikes_match_the_amount(monkeypatch):
+    monkeypatch.setattr(box, "get_last", lambda *_: 6929.5)
+    for amount in range(1000, 300001, 1000):
+        s1, s2 = box.get_strikes(FakeIB(), amount)
+        assert (s2 - s1) * 100 == amount
