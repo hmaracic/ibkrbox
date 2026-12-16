@@ -130,15 +130,17 @@ def run(
         print(f"\n{quantity} x {bag.symbol} {s1:g}/{s2:g} box, {expiry}, {days} days")
         for action, option in legs:
             print(f"  {action:4} {option.strike:g} {option.right}")
-        print(f"Limit:  {describe(prices[0])}")
         if len(prices) > 1:
-            print(f"At worst: {describe(prices[-1])}")
+            print(f"Start: {describe(prices[0])}")
+            print(f"End:   {describe(prices[-1])}")
+        else:
+            print(f"Limit: {describe(prices[0])}")
         cash = abs(prices[0]) * multiplier * quantity
-        worst = abs(prices[-1]) * multiplier * quantity
+        end_cash = abs(prices[-1]) * multiplier * quantity
         owed = width * multiplier * quantity
         verbs = ("Borrow", "repay") if short else ("Lend", "receive")
-        to_worst = f" (at worst {worst:,.2f})" if worst != cash else ""
-        print(f"{verbs[0]} {cash:,.2f}{to_worst}, {verbs[1]} {owed:,.2f} on {expiry}")
+        at_end = f" ({end_cash:,.2f} at the end price)" if len(prices) > 1 else ""
+        print(f"{verbs[0]} {cash:,.2f}{at_end}, {verbs[1]} {owed:,.2f} on {expiry}")
         print("Amounts and rates are before commissions.")
 
         if not execute:

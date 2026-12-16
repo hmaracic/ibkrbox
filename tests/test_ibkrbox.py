@@ -232,8 +232,18 @@ def test_preview_sends_nothing_and_shows_the_rate(monkeypatch):
     assert not ib.prices
     assert "20270115, 59 days" in result.output
     assert "4.90% APR (4.80% simple)" in result.output
-    assert "At worst: -495.90 = 5.23% APR" in result.output
-    assert "Borrow 49,615.00 (at worst 49,590.00), repay 50,000.00" in result.output
+    assert "Start: -496.15 = 4.90% APR" in result.output
+    assert "End:   -495.90 = 5.23% APR" in result.output
+    assert (
+        "Borrow 49,615.00 (49,590.00 at the end price), repay 50,000.00"
+        in result.output
+    )
+
+
+def test_summary_without_offset_shows_one_price(monkeypatch):
+    result, _ = run(monkeypatch, REAL.replace("--offset 0.25", ""))
+    assert "Limit: -496.15 = 4.90% APR" in result.output
+    assert "Start:" not in result.output and "end price" not in result.output
 
 
 @pytest.mark.parametrize(
