@@ -229,7 +229,12 @@ def run(
             print(f"Start: {describe(prices[0])}")
             print(f"End:   {describe(prices[-1])}")
             minutes = math.ceil(len(prices) * timeout / 60)
-            print(f"Steps: {len(prices)} prices, {timeout}s each, up to {minutes} min")
+            print(
+                f"Steps: {len(prices)} prices, {step:.2f} apart, {timeout}s each, "
+                f"up to {minutes} min"
+            )
+            print("Prices to try, with APR:")
+            print(box.list_prices(prices, width, days))
         else:
             print(f"Limit: {describe(prices[0])}")
         print(box.describe_market(days, source or "haven"))

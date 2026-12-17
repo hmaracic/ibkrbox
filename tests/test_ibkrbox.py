@@ -796,6 +796,24 @@ def test_length(start, expiry, length):
     assert box.describe_length(expiry, date(*start)) == length
 
 
+def test_every_price_tried_is_listed_first(monkeypatch):
+    args = BOX.replace("0.25", "0.3") + "--short -r 4.5 --step 0.1 --execute"
+    result, ib = run(monkeypatch, args)
+    before, after = result.output.split("Prices to try, with APR:\n")
+    assert f"Steps: {len(ib.prices)} prices, 0.10 apart, 20s each" in before
+    words = after.split("Market rates")[0].split()
+    listed = list(zip(words[::2], words[1::2]))
+    assert listed == [
+        (f"{p:.2f}", f"{box.rate_from_price(p, 1000, 122):.2f}%") for p in ib.prices
+    ]
+    assert len(listed) > 5
+
+
+def test_one_price_needs_no_list(monkeypatch):
+    output = run(monkeypatch, "--s1 7000 --s2 8000 -e 20270319 -l 989")[0].output
+    assert "Prices to try" not in output and "Limit:" in output
+
+
 # -- command line ----------------------------------------------------------
 
 

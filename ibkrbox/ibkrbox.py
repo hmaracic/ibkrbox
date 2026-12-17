@@ -179,6 +179,14 @@ def offset_from_rate(
     return max(end - floor_to_tick(limit, tick), Decimal(0))
 
 
+def list_prices(prices, width, days, per_row=5):
+    """Every price with its compounded rate, in rows."""
+    cells = [f"{p:.2f} {rate_from_price(p, width, days):5.2f}%" for p in prices]
+    size = max(len(cell) for cell in cells)
+    rows = [cells[i : i + per_row] for i in range(0, len(cells), per_row)]
+    return "\n".join("  " + "   ".join(c.rjust(size) for c in row) for row in rows)
+
+
 def check_prices(
     prices, width, days, tick=DEFAULT_STEP, max_slippage=MAX_RATE_SLIPPAGE
 ):
