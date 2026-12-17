@@ -314,8 +314,8 @@ def test_treasury_uses_last_month_when_this_one_is_empty(monkeypatch):
     monkeypatch.setattr(box, "today", lambda: date(2027, 1, 1))
     monkeypatch.setattr(box, "download_treasury", download)
     monkeypatch.setattr(box, "MAX_RATE_AGE", 99)
-    rate, day = box.get_treasury_rate(365)
-    assert rate == pytest.approx(4.69) and day == date(2026, 12, 16)
+    rate = box.get_treasury_rate(365)
+    assert rate.percent == pytest.approx(4.69) and rate.day == date(2026, 12, 16)
     assert asked == ["202701", "202612"]
 
 
@@ -468,7 +468,7 @@ def test_automatic_strikes(monkeypatch, args, strikes, boxes, owed):
     result, ib = run(monkeypatch, args)
     assert result.exit_code == 0, result.output
     assert f"\n{boxes} x " in result.output and f" {strikes} box" in result.output
-    assert f"repay {owed}" in result.output
+    assert f"Repay:    {owed}" in result.output
     assert ib.orders[0].totalQuantity == boxes
 
 
@@ -574,8 +574,9 @@ def test_the_whole_order_that_reaches_tws(monkeypatch, short, es, actions, price
             pays += value if leg.action == "BUY" else -value
         assert pays * multiplier * 3 == (-1 if short else 1) * 500 * multiplier * 3
     cash, owed = 496.15 * multiplier * 3, 500 * multiplier * 3
-    verbs = ("Borrow", "repay") if short else ("Lend", "receive")
-    assert f"{verbs[0]} {cash:,.2f}, {verbs[1]} {owed:,.2f}" in result.output
+    verbs = ("Borrow:  ", "Repay:   ") if short else ("Lend:    ", "Receive: ")
+    assert f"{verbs[0]} {cash:,.2f}\n{verbs[1]} {owed:,.2f} on 15 Jan" in result.output
+    assert f"Interest: {owed - cash:,.2f}\n" in result.output
 
 
 @pytest.mark.parametrize(
@@ -613,7 +614,7 @@ def test_anything_but_yes_sends_nothing(monkeypatch, answer):
 def test_the_summary_comes_before_the_question(monkeypatch):
     output = run(monkeypatch, REAL + " --execute")[0].output
     question = output.index("Send this order")
-    for part in ("Start:", "End:", "Market:", "Borrow 49,615.00"):
+    for part in ("Start:", "End:", "Market rates", "Borrow:", "Interest:"):
         assert output.index(part) < question
     assert question < output.index("limit -496.15")
 
@@ -669,14 +670,57 @@ def test_lost_connection_is_explained(monkeypatch):
 def test_the_summary_always_shows_both_rates(monkeypatch, args):
     december(monkeypatch)
     output = run(monkeypatch, AUTO + args)[0].output
-    assert "Market: Treasury 4.39% (16 Dec), Haven boxes 4.83% (16 Dec)" in output
+    assert (
+        "Market rates for 92 days:\n"
+        "  Treasury    4.39%  (between the 3-month and 4-month rates, 16 Dec)\n"
+        "  Haven boxes 4.83%  (between the 3-month and 6-month rates, 16 Dec)\n"
+    ) in output
 
 
 def test_missing_market_rates_do_not_stop_a_price_you_gave(monkeypatch):
     december(monkeypatch, haven=OSError("down"))
     result, ib = run(monkeypatch, AUTO + "-l 989 --execute")
     assert result.exit_code == 0 and ib.prices
-    assert "Market: Treasury 4.39% (16 Dec), Haven boxes not available" in result.output
+    assert "Haven boxes not available" in result.output
+
+
+@pytest.mark.parametrize(
+    "days, treasury, haven",
+    [
+        (14, "1-month rate, the shortest", "1-month rate, the shortest"),
+        (40, "between the 1-month and 1.5-month", "between the 1-month and 3-month"),
+        (90, "between the 2-month and 3-month", "3-month rate"),
+        (365, "1-year rate", "1-year rate"),
+        (500, "between the 1-year and 2-year", "between the 1-year and 2-year"),
+        (730, "2-year rate", "2-year rate"),
+        (1100, "3-year rate, the longest", "3-year rate, the longest"),
+    ],
+)
+def test_the_terms_named_are_the_terms_used(days, treasury, haven):
+    for parse, text, expected in (
+        (box.parse_treasury_csv, CSV, treasury),
+        (box.parse_haven_csv, HAVEN, haven),
+    ):
+        curve = parse(text)[1]
+        assert box.describe_basis(curve, days).startswith(expected)
+
+
+@pytest.mark.parametrize(
+    "start, expiry, length",
+    [
+        ((2026, 12, 17), "20271217", "1 year"),
+        ((2026, 12, 17), "20270319", "3 months 2 days"),
+        ((2026, 12, 17), "20261218", "1 day"),
+        ((2026, 12, 17), "20270117", "1 month"),
+        ((2026, 12, 17), "20281215", "1 year 11 months 28 days"),
+        ((2026, 12, 18), "20290119", "2 years 1 month 1 day"),
+        ((2027, 1, 31), "20270228", "28 days"),
+        ((2027, 1, 31), "20270301", "1 month 1 day"),
+        ((2028, 2, 29), "20290228", "11 months 30 days"),
+    ],
+)
+def test_length(start, expiry, length):
+    assert box.describe_length(expiry, date(*start)) == length
 
 
 # -- command line ----------------------------------------------------------
@@ -690,10 +734,12 @@ def test_preview_sends_nothing_and_shows_the_rate(monkeypatch):
     assert "4.90% APR (4.80% simple)" in result.output
     assert "Start: -496.15 = 4.90% APR" in result.output
     assert "End:   -495.90 = 5.23% APR" in result.output
+    assert "Borrow:   49,615.00 (49,590.00 at the end price)\n" in result.output
     assert (
-        "Borrow 49,615.00 (49,590.00 at the end price), repay 50,000.00"
+        "Repay:    50,000.00 on 15 Jan 2027, in 1 month 29 days (59 days)\n"
         in result.output
     )
+    assert "Interest: 385.00 (410.00 at the end price)\n" in result.output
 
 
 def test_summary_without_offset_shows_one_price(monkeypatch):

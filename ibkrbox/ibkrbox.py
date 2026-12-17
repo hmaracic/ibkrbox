@@ -6,6 +6,7 @@ A box is always sent as a BUY of a four-leg combo:
 So "a higher signed price" always means "a worse price for you".
 """
 
+import calendar
 import csv
 import functools
 import io
@@ -14,6 +15,7 @@ import re
 import urllib.request
 from datetime import date, datetime, timedelta, timezone
 from decimal import ROUND_FLOOR, Decimal
+from typing import NamedTuple
 from zoneinfo import ZoneInfo
 
 from ib_async import (
@@ -99,6 +101,19 @@ def days_to(expiry, start=None):
     if days < 1:
         raise BoxError(f"expiry {expiry} is not in the future")
     return days
+
+
+def describe_length(expiry, start=None):
+    """Time to expiry in calendar terms: '1 year 2 months 3 days'."""
+    start, end = start or today(), parse_expiry(expiry)
+    months = (end.year - start.year) * 12 + end.month - start.month
+    if end.day < start.day:
+        months -= 1
+    year, month = divmod(start.year * 12 + start.month - 1 + months, 12)
+    last_day = calendar.monthrange(year, month + 1)[1]
+    days = (end - date(year, month + 1, min(start.day, last_day))).days
+    counts = ((months // 12, "year"), (months % 12, "month"), (days, "day"))
+    return " ".join(f"{n} {unit}{'s' * (n > 1)}" for n, unit in counts if n)
 
 
 def price_from_rate(rate, width, days):
@@ -198,6 +213,12 @@ class NoRate(BoxError):
     """A source of rates could not be used."""
 
 
+class MarketRate(NamedTuple):
+    percent: float
+    day: date  # published for this day
+    basis: str  # the published terms it comes from
+
+
 @functools.cache
 def download(url):
     request = urllib.request.Request(url, headers={"User-Agent": "ibkrbox"})
@@ -261,6 +282,28 @@ def interpolate(curve, days):
     return curve[-1][1]
 
 
+def term_name(days):
+    """A published term: '3-month', '1.5-month', '2-year'."""
+    months = round(days / (365 / 12) * 2) / 2
+    if months >= 12 and months % 12 == 0:
+        return f"{months / 12:g}-year"
+    return f"{months:g}-month"
+
+
+def describe_basis(curve, days):
+    """Which published terms interpolate() uses for this many days."""
+    for term, _ in curve:
+        if abs(term - days) < 0.5:
+            return f"{term_name(term)} rate"
+    if days < curve[0][0]:
+        return f"{term_name(curve[0][0])} rate, the shortest"
+    if days > curve[-1][0]:
+        return f"{term_name(curve[-1][0])} rate, the longest"
+    below = max(term for term, _ in curve if term < days)
+    above = min(term for term, _ in curve if term > days)
+    return f"between the {term_name(below)} and {term_name(above)} rates"
+
+
 def check_curve(name, day, curve, days):
     """Refuse rates that are missing, old, absurd or for shorter terms."""
     if not curve:
@@ -275,7 +318,7 @@ def check_curve(name, day, curve, days):
 
 
 def get_treasury_rate(days):
-    """Treasury yield for this many days, in percent, and its date."""
+    """Treasury yield for this many days."""
     this_month = today()
     last_month = this_month.replace(day=1) - timedelta(days=1)
     try:
@@ -287,30 +330,32 @@ def get_treasury_rate(days):
     except (OSError, ValueError, KeyError, TypeError) as error:
         raise NoRate(f"could not read Treasury rates ({error})") from error
     check_curve("Treasury", day, curve, days)
-    return interpolate(curve, days), day
+    return MarketRate(interpolate(curve, days), day, describe_basis(curve, days))
 
 
 def get_haven_rate(days):
-    """SPX box rate for this many days, in percent, and its date."""
+    """SPX box rate for this many days."""
     try:
         day, curve = parse_haven_csv(download_haven())
     except (OSError, ValueError, KeyError, TypeError) as error:
         raise NoRate(f"could not read Haven box rates ({error})") from error
     check_curve("Haven", day, curve, days)
-    return interpolate(curve, days), day
+    return MarketRate(interpolate(curve, days), day, describe_basis(curve, days))
 
 
 def describe_market(days, source="haven"):
     """Treasury and Haven rates for comparison. Never stops the program."""
-    parts = []
+    lines = [f"Market rates for {days} days:"]
     sources = [("Treasury", get_treasury_rate), ("Haven boxes", get_haven_rate)]
     for name, get in sources[: 2 if source == "haven" else 1]:
         try:
-            rate, day = get(days)
-            parts.append(f"{name} {rate:.2f}% ({day:%d %b})")
+            rate = get(days)
+            lines.append(
+                f"  {name:11} {rate.percent:.2f}%  ({rate.basis}, {rate.day:%d %b})"
+            )
         except NoRate:
-            parts.append(f"{name} not available")
-    return ", ".join(parts)
+            lines.append(f"  {name:11} not available")
+    return "\n".join(lines)
 
 
 def automatic_range(treasury, market, short, worse=None):
@@ -333,7 +378,7 @@ def get_market_rate(days, premium=TREASURY_SPREAD, source="haven"):
     there is no way to tell which is wrong, and the user has to decide."""
     treasury = treasury_error = None
     try:
-        treasury, day = get_treasury_rate(days)
+        treasury, day, _ = get_treasury_rate(days)
         expected = treasury + premium
         print(
             f"Treasury {treasury:.2f}% {premium:+.2f} premium = {expected:.2f}% "
@@ -343,7 +388,7 @@ def get_market_rate(days, premium=TREASURY_SPREAD, source="haven"):
         treasury_error = error
     if source == "haven":
         try:
-            haven, day = get_haven_rate(days)
+            haven, day, _ = get_haven_rate(days)
         except NoRate as error:
             print(f"WARNING: not using Haven: {error}")
         else:

@@ -222,13 +222,22 @@ def run(
             print(f"Steps: {len(prices)} prices, {timeout}s each, up to {minutes} min")
         else:
             print(f"Limit: {describe(prices[0])}")
-        print(f"Market: {box.describe_market(days, source or 'haven')}")
+        print(box.describe_market(days, source or "haven"))
         cash = abs(prices[0]) * multiplier * quantity
         end_cash = abs(prices[-1]) * multiplier * quantity
         owed = width * multiplier * quantity
-        verbs = ("Borrow", "repay") if short else ("Lend", "receive")
-        at_end = f" ({end_cash:,.2f} at the end price)" if len(prices) > 1 else ""
-        print(f"{verbs[0]} {cash:,.2f}{at_end}, {verbs[1]} {owed:,.2f} on {expiry}")
+        verbs = ("Borrow", "Repay") if short else ("Lend", "Receive")
+
+        def at_end(amount):
+            return f" ({amount:,.2f} at the end price)" if len(prices) > 1 else ""
+
+        owed = box.Decimal(str(owed))
+        due = f"{box.parse_expiry(expiry):%d %b %Y}"
+        length = box.describe_length(expiry)
+        print()
+        print(f"{verbs[0] + ':':9} {cash:,.2f}{at_end(end_cash)}")
+        print(f"{verbs[1] + ':':9} {owed:,.2f} on {due}, in {length} ({days} days)")
+        print(f"Interest: {owed - cash:,.2f}{at_end(owed - end_cash)}")
         print("Amounts and rates are before commissions.")
 
         if not execute:
