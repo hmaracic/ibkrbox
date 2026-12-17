@@ -48,12 +48,12 @@ This starts at 989.00 and gives way to 988.50 at most.
 ```code
 ibkrbox --short --s1 7000 --s2 8000 -e 20270319 --rate 4.5 --rate-offset 0.25
 ```
-This starts at 4.50% and goes to 4.75% at most. When lending, it goes down to 4.25% instead. `--rate-offset` also works with `--limit`, and with the automatic Treasury rate. The price moves 0.05 at a time, so long terms take many steps: the summary shows how many and how long that can take.
+This starts at 4.50% and goes to 4.75% at most. When lending, it goes down to 4.25% instead. `--rate-offset` also works with `--limit`, and with the automatic Treasury rate. The price moves 0.05 at a time, so long terms take many steps: the summary shows how many and how long that can take. Use `--step` to change that: larger is faster, smaller can get a slightly better price. SPX boxes allow steps down to 0.01. The last price is always tried, even if the last step is shorter.
 
 ## How rates are calculated
 `price = width / (1 + rate) ^ (days / 365)`, where `days` are calendar days from today (in New York) to expiry. This is the EU APR convention, before commissions. The simple, non-compounded rate is shown next to it for comparison with sites that use that.
 
-Without `--rate` or `--limit`, the rate is the Treasury yield for that term plus 0.30. That is a rough guide: check it against recent trades.
+Without `--rate` or `--limit`, the rate is the Treasury yield for that term plus 0.30, or plus `--premium`. That is a rough guide: check it against recent trades.
 
 ## Safety checks
 The tool does not send orders outside regular trading hours, because the price would give way with nobody there to fill it. It also refuses a price that implies more than 15% a year, an offset over 5% of the price, and an offset that moves the rate by more than 1 percentage point.

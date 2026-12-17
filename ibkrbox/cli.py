@@ -59,6 +59,20 @@ CONTEXT_SETTINGS = dict(
     type=click.FloatRange(min=0, max=box.MAX_RATE_SLIPPAGE),
 )
 @click.option(
+    "--step",
+    default=float(box.DEFAULT_STEP),
+    show_default=True,
+    help="how much to change the price at a time with --offset or --rate-offset. "
+    "Multiples of 0.01, or of 0.05 with --es",
+    type=float,
+)
+@click.option(
+    "--premium",
+    help="percentage points to add to the Treasury rate, when neither --rate nor "
+    f"--limit is given  [default: {box.TREASURY_SPREAD}]",
+    type=click.FloatRange(min=-1, max=5),
+)
+@click.option(
     "-q",
     "--quantity",
     default=1,
@@ -81,10 +95,17 @@ def cli(**options):
 
 def run(
     ip, port, s1, s2, rate, amount, months, expiry, limit, quantity, short, es,
-    execute, acc, timeout, offset, rate_offset,
+    execute, acc, timeout, offset, rate_offset, step, premium,
 ):  # fmt: skip
     if limit is not None and rate is not None:
         raise click.UsageError("pass --limit or --rate, not both")
+    if premium is not None and (limit is not None or rate is not None):
+        raise click.UsageError(
+            "--premium is only for the Treasury rate, not with --rate or --limit"
+        )
+    if premium is None:
+        premium = box.TREASURY_SPREAD
+    tick = box.tick_for_step(step, es)
     if offset is not None and rate_offset is not None:
         raise click.UsageError("pass --offset or --rate-offset, not both")
     if limit == 0:
@@ -120,16 +141,18 @@ def run(
         if limit is None:
             if rate is None:
                 treasury = box.get_rate(days)
-                rate = treasury + box.TREASURY_SPREAD
-                print(f"Treasury rate {treasury:.2f}% + {box.TREASURY_SPREAD:.2f}")
+                rate = treasury + premium
+                print(f"Treasury rate {treasury:.2f}% {premium:+.2f} premium")
             limit = box.price_from_rate(rate, width, days)
         limit = -abs(limit) if short else abs(limit)
         if rate_offset is not None:
             if rate is None:
                 rate = box.rate_from_price(limit, width, days)
-            offset = box.offset_from_rate(limit, rate, rate_offset, width, days)
-        prices = box.price_ladder(limit, offset)
-        box.check_prices(prices, width, days)
+            offset = box.offset_from_rate(
+                limit, rate, rate_offset, width, days, tick
+            )
+        prices = box.price_ladder(limit, offset, step, tick)
+        box.check_prices(prices, width, days, tick)
 
         multiplier = 50 if es else 100
 

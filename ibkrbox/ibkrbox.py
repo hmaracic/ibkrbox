@@ -26,7 +26,10 @@ from ib_async import (
     Option,
 )
 
-MIN_TICK = Decimal("0.05")
+DEFAULT_STEP = Decimal("0.05")
+# Cboe accepts SPX boxes in 0.01 steps (its complex book specification). Whether
+# CME takes finer ES prices is not verified, so ES stays at multiples of 0.05.
+FINE_TICK = Decimal("0.01")
 # Seconds to wait for TWS to confirm a cancel.
 CANCEL_TIMEOUT = 30
 # Safety limits, in percent per year.
@@ -90,36 +93,55 @@ def simple_rate_from_price(price, width, days):
     return (float(width) / abs(float(price)) - 1) * 365 / days * 100
 
 
-def floor_to_tick(price):
+def tick_for_step(step, is_future=False):
+    """The grid prices must be on: 0.05, or 0.01 when the step needs it."""
+    step = Decimal(str(step))
+    if step > 0 and step % DEFAULT_STEP == 0:
+        return DEFAULT_STEP
+    if step > 0 and step % FINE_TICK == 0 and not is_future:
+        return FINE_TICK
+    smallest = DEFAULT_STEP if is_future else FINE_TICK
+    raise BoxError(f"--step must be a multiple of {smallest}")
+
+
+def floor_to_tick(price, tick=DEFAULT_STEP):
     """Round a signed price to a tick, never to one worse than asked for."""
-    ticks = (Decimal(str(price)) / MIN_TICK).to_integral_value(ROUND_FLOOR)
-    return ticks * MIN_TICK
+    ticks = (Decimal(str(price)) / tick).to_integral_value(ROUND_FLOOR)
+    return ticks * tick
 
 
-def price_ladder(limit, offset=None):
-    """Signed prices to try, from `limit` to at most `limit + offset`."""
-    start = floor_to_tick(limit)
+def price_ladder(limit, offset=None, step=DEFAULT_STEP, tick=DEFAULT_STEP):
+    """Signed prices to try, from `limit` to at most `limit + offset`.
+
+    The last price is always tried, even if that makes the last step shorter."""
+    step = Decimal(str(step))
+    start = floor_to_tick(limit, tick)
     offset = Decimal(str(offset or 0))
     if offset < 0:
         raise BoxError("--offset must be positive: it is how far to give way")
     if offset > abs(start) * MAX_OFFSET_FRACTION:
         raise BoxError("--offset must be less than 5% of the limit price")
-    steps = int(offset // MIN_TICK)
-    return [start + i * MIN_TICK for i in range(steps + 1)]
+    end = start + offset // tick * tick
+    prices = [start + i * step for i in range(int((end - start) // step) + 1)]
+    if prices[-1] < end:
+        prices.append(end)
+    return prices
 
 
-def offset_from_rate(limit, start_rate, rate_offset, width, days):
+def offset_from_rate(
+    limit, start_rate, rate_offset, width, days, tick=DEFAULT_STEP
+):
     """The price offset that lets the rate get worse by `rate_offset` points.
 
     Worse is a higher rate when borrowing (negative limit), a lower one when
     lending. The last price is rounded so the rate never passes the end rate."""
     sign = -1 if limit < 0 else 1
     end_rate = start_rate - sign * rate_offset
-    end = floor_to_tick(sign * price_from_rate(end_rate, width, days))
-    return max(end - floor_to_tick(limit), Decimal(0))
+    end = floor_to_tick(sign * price_from_rate(end_rate, width, days), tick)
+    return max(end - floor_to_tick(limit, tick), Decimal(0))
 
 
-def check_prices(prices, width, days):
+def check_prices(prices, width, days, tick=DEFAULT_STEP):
     """Refuse prices that are almost certainly a mistake."""
     for price in (prices[0], prices[-1]):
         if not 0 < abs(price) < Decimal(str(width)):
@@ -133,7 +155,7 @@ def check_prices(prices, width, days):
             "limit. Check the limit price, strikes and expiry"
         )
     # The start price can be rounded to a rate up to one tick better than asked.
-    one_tick = abs(rate_from_price(prices[0] + MIN_TICK, width, days) - rates[0])
+    one_tick = abs(rate_from_price(prices[0] + tick, width, days) - rates[0])
     if abs(rates[1] - rates[0]) > MAX_RATE_SLIPPAGE + one_tick:
         raise BoxError(
             f"the offset would move the rate from {rates[0]:.2f}% to {rates[1]:.2f}%, "

@@ -99,16 +99,53 @@ REAL = "-a 50000 -m 2 --short --s1 6500 --s2 7000 -l -496.15 --offset 0.25 -t 24
 @pytest.mark.parametrize("offset", [None, 0, 0.05, 0.25, 0.5, 1.0, 2.5])
 def test_ladder_never_passes_the_offset(sign, offset):
     for ticks in range(9000, 19900, 7):
-        limit = D(sign * ticks) * box.MIN_TICK
+        limit = D(sign * ticks) * box.DEFAULT_STEP
         prices = box.price_ladder(limit, offset)
         assert prices[0] == limit
         assert prices[-1] == limit + D(str(offset or 0))
-        assert all(b - a == box.MIN_TICK for a, b in zip(prices, prices[1:]))
+        assert all(b - a == box.DEFAULT_STEP for a, b in zip(prices, prices[1:]))
 
 
 def test_uneven_offset_and_limit_never_round_to_a_worse_price():
     assert box.price_ladder(-988.32, 0.12) == [D("-988.35"), D("-988.30"), D("-988.25")]
     assert box.price_ladder(988.32) == [D("988.30")]
+
+
+def test_step():
+    def tries(limit, offset, step):
+        tick = box.tick_for_step(step)
+        return [float(p) for p in box.price_ladder(limit, offset, step, tick)]
+
+    assert tries(-989, 0.2, 0.1) == [-989.00, -988.90, -988.80]
+    # the end price is tried although 0.55 is not a multiple of the step
+    assert tries(-989, 0.55, 0.25) == [-989.00, -988.75, -988.50, -988.45]
+    assert tries(-989, 0.2, 5) == [-989.00, -988.80]
+    assert tries(-988.32, 0.03, 0.01) == [-988.32, -988.31, -988.30, -988.29]
+    assert tries(-988.32, None, 0.02) == [-988.32]
+    assert tries(-988.32, None, 0.05) == [-988.35]
+
+
+@pytest.mark.parametrize("step", [0.01, 0.02, 0.05, 0.07, 0.25])
+@pytest.mark.parametrize("sign", [1, -1])
+def test_any_step_goes_from_start_to_end_and_not_past_it(sign, step):
+    tick = box.tick_for_step(step)
+    for cents in range(90000, 99000, 137):
+        for offset in (0.01, 0.1, 0.33, 1.0):
+            limit = D(sign * cents) / 100
+            prices = box.price_ladder(limit, offset, step, tick)
+            assert limit - tick < prices[0] <= limit
+            end = prices[0] + D(str(offset))
+            assert end - tick < prices[-1] <= end
+            gaps = [b - a for a, b in zip(prices, prices[1:])]
+            assert all(g == D(str(step)) for g in gaps[:-1])
+            assert all(0 < g <= D(str(step)) for g in gaps)
+            assert all(p % tick == 0 for p in prices)
+
+
+def test_bad_steps_are_refused():
+    for step, es in ((0, False), (-0.05, False), (0.005, False), (0.01, True)):
+        with pytest.raises(box.BoxError):
+            box.tick_for_step(step, es)
 
 
 @pytest.mark.parametrize("limit", [-476.1, 476.1])
@@ -153,7 +190,7 @@ def test_rate_offset_reaches_the_end_rate_but_never_passes_it(sign, width, days)
             box.check_prices(prices, width, days)
             end = start - sign * points
             last = box.rate_from_price(prices[-1], width, days)
-            beyond = box.rate_from_price(prices[-1] + box.MIN_TICK, width, days)
+            beyond = box.rate_from_price(prices[-1] + box.DEFAULT_STEP, width, days)
             if sign < 0:  # borrowing: rates rise
                 assert last <= end + 1e-9 < beyond + 1e-9
             else:
@@ -184,6 +221,32 @@ def test_rate_offset_works_from_any_starting_point(monkeypatch, args, start, end
     ]
     assert rates == pytest.approx([start, end], abs=0.02)
     assert "Steps: " in result.output
+
+
+def test_step_reaches_the_orders(monkeypatch):
+    args = BOX.replace("0.25", "0.02") + "--short -l 985.5 --step 0.01 --execute"
+    result, ib = run(monkeypatch, args)
+    assert result.exit_code == 0, result.output
+    assert [str(p) for p in ib.prices[:3]] == ["-985.50", "-985.49", "-985.48"]
+    assert box.rate_from_price(ib.prices[-1], 1000, 122) <= (
+        box.rate_from_price(985.5, 1000, 122) + 0.02
+    )
+
+
+def test_fine_step_gets_within_a_cent_of_the_end_rate(monkeypatch):
+    args = BOX + "--short -r 4.5 --step 0.01 --execute"
+    last = run(monkeypatch, args)[1].prices[-1]
+    assert box.rate_from_price(last, 1000, 122) <= 4.75
+    assert box.rate_from_price(last + D("0.01"), 1000, 122) > 4.75
+
+
+@pytest.mark.parametrize("premium, start", [(0.5, 5.00), (0, 4.50), (-0.1, 4.40)])
+def test_premium(monkeypatch, premium, start):
+    monkeypatch.setattr(box, "download_treasury", lambda _: CSV)
+    args = f"--s1 7000 --s2 8000 -e 20270319 --short --premium {premium}"
+    result, _ = run(monkeypatch, args)
+    line = next(x for x in result.output.splitlines() if x.startswith("Limit:"))
+    assert float(line.split("= ")[1].split("%")[0]) == pytest.approx(start, abs=0.02)
 
 
 # -- Treasury --------------------------------------------------------------
@@ -379,6 +442,11 @@ def test_summary_without_offset_shows_one_price(monkeypatch):
         ("--s1 6500 --s2 7000 -l 496", "--expiry"),
         ("-a 50000 -m 2 -r 5 --offset 1 --rate-offset 0.2", "not both"),
         ("-a 50000 -m 2 -r 5 --rate-offset 25", "0<=x<=1"),
+        ("-a 50000 -m 2 -r 5 --premium 0.3", "--premium is only"),
+        ("-a 50000 -m 2 -l 496 --premium 0.3", "--premium is only"),
+        ("-a 50000 -m 2 --premium 30", "-1<=x<=5"),
+        ("-a 50000 -m 2 -r 5 --step 0.003", "multiple of 0.01"),
+        ("-a 50000 -m 2 -r 5 --step 0.01 --es", "multiple of 0.05"),
         ("-a 50000 -m 2 -r 5 --rate-offset -0.2", "0<=x<=1"),
         ("-a 50500 -m 2", "multiple of 1000"),
     ],
