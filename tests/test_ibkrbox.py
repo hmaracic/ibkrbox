@@ -82,6 +82,11 @@ def fixed_day(monkeypatch):
     monkeypatch.setattr(box, "today", lambda: TODAY)
     monkeypatch.setattr(box, "now", lambda: OPEN)
 
+    def offline(*_):
+        raise OSError("tests do not use the network")
+
+    monkeypatch.setattr(box, "download", offline)
+
 
 # Real rows, published by Treasury and Haven on 15 and 16 December 2026.
 CSV = """Date,"1 Mo","1.5 Month","2 Mo","3 Mo","4 Mo","6 Mo","1 Yr","2 Yr","3 Yr"
@@ -116,10 +121,10 @@ def december(monkeypatch, haven=HAVEN, treasury=CSV, day=date(2026, 12, 17)):
     monkeypatch.setattr(box, "download_haven", serve(haven))
 
 
-def run(monkeypatch, args, ib=None):
+def run(monkeypatch, args, ib=None, answer="y\n"):
     ib = ib or FakeIB()
     monkeypatch.setattr(box, "get_ib", lambda *_: ib)
-    return CliRunner().invoke(cli_module.cli, args.split()), ib
+    return CliRunner().invoke(cli_module.cli, args.split(), input=answer), ib
 
 
 REAL = "-a 50000 -m 2 --short --s1 6500 --s2 7000 -l -496.15 --offset 0.25 -t 240"
@@ -593,6 +598,85 @@ def test_nothing_is_sent_without_trading_hours(monkeypatch):
     ib.hours = ""
     result, ib = run(monkeypatch, REAL + " --execute", ib)
     assert result.exit_code == 1 and not ib.prices
+
+
+# -- confirmation ----------------------------------------------------------
+
+
+@pytest.mark.parametrize("answer", ["n\n", "\n", "", "no\n"])
+def test_anything_but_yes_sends_nothing(monkeypatch, answer):
+    result, ib = run(monkeypatch, REAL + " --execute", answer=answer)
+    assert result.exit_code == 1 and not ib.prices and ib.disconnected
+    assert "Send this order to TWS at localhost:7496? [y/N]" in result.output
+
+
+def test_the_summary_comes_before_the_question(monkeypatch):
+    output = run(monkeypatch, REAL + " --execute")[0].output
+    question = output.index("Send this order")
+    for part in ("Start:", "End:", "Market:", "Borrow 49,615.00"):
+        assert output.index(part) < question
+    assert question < output.index("limit -496.15")
+
+
+@pytest.mark.parametrize("flag", ["-y", "--yes"])
+def test_yes_skips_the_question(monkeypatch, flag):
+    result, ib = run(monkeypatch, f"{REAL} --execute {flag}", answer="")
+    assert result.exit_code == 0 and ib.prices
+    assert "Send this order" not in result.output
+
+
+def test_yes_alone_sends_nothing(monkeypatch):
+    result, ib = run(monkeypatch, REAL + " -y")
+    assert result.exit_code == 0 and not ib.prices
+    assert "Nothing was sent" in result.output
+
+
+def test_no_question_while_the_market_is_closed(monkeypatch):
+    closed = datetime(2026, 11, 17, 9, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(box, "now", lambda: closed)
+    assert "Send this" not in run(monkeypatch, REAL + " --execute")[0].output
+
+
+@pytest.mark.parametrize("change", ["closed", "next day"])
+def test_a_late_yes_sends_nothing(monkeypatch, change):
+    def confirm(*_, **__):
+        if change == "closed":
+            late = datetime(2026, 11, 17, 22, 0, tzinfo=timezone.utc)
+            monkeypatch.setattr(box, "now", lambda: late)
+        else:
+            monkeypatch.setattr(box, "today", lambda: date(2026, 11, 18))
+
+    monkeypatch.setattr(cli_module.click, "confirm", confirm)
+    result, ib = run(monkeypatch, REAL + " --execute")
+    assert result.exit_code == 1 and not ib.prices
+
+
+def test_lost_connection_is_explained(monkeypatch):
+    ib = FakeIB()
+
+    def gone(_):
+        raise ConnectionError("Not connected")
+
+    ib.reqContractDetails = gone
+    result, _ = run(monkeypatch, REAL + " --execute", ib)
+    assert result.exit_code == 1 and "lost the connection" in result.output
+
+
+# -- market rates in the summary -------------------------------------------
+
+
+@pytest.mark.parametrize("args", ["-l 989", "-r 4.5", "", "-r 4.5 --rate-offset 0.2"])
+def test_the_summary_always_shows_both_rates(monkeypatch, args):
+    december(monkeypatch)
+    output = run(monkeypatch, AUTO + args)[0].output
+    assert "Market: Treasury 4.39% (16 Dec), Haven boxes 4.83% (16 Dec)" in output
+
+
+def test_missing_market_rates_do_not_stop_a_price_you_gave(monkeypatch):
+    december(monkeypatch, haven=OSError("down"))
+    result, ib = run(monkeypatch, AUTO + "-l 989 --execute")
+    assert result.exit_code == 0 and ib.prices
+    assert "Market: Treasury 4.39% (16 Dec), Haven boxes not available" in result.output
 
 
 # -- command line ----------------------------------------------------------

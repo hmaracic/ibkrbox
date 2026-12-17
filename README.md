@@ -26,7 +26,7 @@ Do not use `pip install ibkrbox`: that installs the original 0.6.0 from PyPI, wi
 ibkrbox -h
 ```
 
-Nothing is sent unless you add `--execute`. The default port, 7496, is normally the live account; paper trading is normally `-p 7497`.
+Nothing is sent unless you add `--execute`, and then it shows the summary and asks first. `-y` skips the question. The default port, 7496, is normally the live account; paper trading is normally `-p 7497`.
 
 ### 1. Lend: SPX box that repays 50K in about 4 months
 ```code

@@ -98,6 +98,9 @@ CONTEXT_SETTINGS = dict(
 @click.option("--short", help="sell the box to borrow", is_flag=True)
 @click.option("--es", help="use ES options", is_flag=True)
 @click.option("--execute", help="send order for execution", is_flag=True)
+@click.option(
+    "-y", "--yes", help="with --execute: do not ask for confirmation", is_flag=True
+)
 def cli(**options):
     """Construct a Box Spread using SPX or ES options.
     Use "execute" option to send order for execution.
@@ -106,12 +109,16 @@ def cli(**options):
         run(**options)
     except box.BoxError as error:
         raise click.ClickException(str(error)) from error
+    except ConnectionError as error:
+        raise click.ClickException(
+            f"lost the connection to TWS ({error}). Check in TWS for an open order"
+        ) from error
 
 
 def run(
     ip, port, s1, s2, rate, amount, months, expiry, limit, quantity, short, es,
     execute, acc, timeout, offset, rate_offset, step, premium,
-    source, pair,
+    source, pair, yes,
 ):  # fmt: skip
     if limit is not None and rate is not None:
         raise click.UsageError("pass --limit or --rate, not both")
@@ -215,6 +222,7 @@ def run(
             print(f"Steps: {len(prices)} prices, {timeout}s each, up to {minutes} min")
         else:
             print(f"Limit: {describe(prices[0])}")
+        print(f"Market: {box.describe_market(days, source or 'haven')}")
         cash = abs(prices[0]) * multiplier * quantity
         end_cash = abs(prices[-1]) * multiplier * quantity
         owed = width * multiplier * quantity
@@ -228,6 +236,12 @@ def run(
             return
         print()
         box.check_market_open(ib, legs[0][1])
+        if not yes:
+            click.confirm(f"Send this order to TWS at {ip}:{port}?", abort=True)
+            # the answer can come much later, so make sure nothing has changed
+            box.check_market_open(ib, legs[0][1])
+            if box.days_to(expiry) != days:
+                raise box.BoxError("the date has changed, so nothing was sent")
         trade = box.work_order(ib, bag, prices, quantity, acc, timeout, describe)
         filled = box.filled_quantity(trade)
         if not filled:

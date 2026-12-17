@@ -7,6 +7,7 @@ So "a higher signed price" always means "a worse price for you".
 """
 
 import csv
+import functools
 import io
 import math
 import re
@@ -197,6 +198,7 @@ class NoRate(BoxError):
     """A source of rates could not be used."""
 
 
+@functools.cache
 def download(url):
     request = urllib.request.Request(url, headers={"User-Agent": "ibkrbox"})
     with urllib.request.urlopen(request, timeout=20) as response:
@@ -296,6 +298,19 @@ def get_haven_rate(days):
         raise NoRate(f"could not read Haven box rates ({error})") from error
     check_curve("Haven", day, curve, days)
     return interpolate(curve, days), day
+
+
+def describe_market(days, source="haven"):
+    """Treasury and Haven rates for comparison. Never stops the program."""
+    parts = []
+    sources = [("Treasury", get_treasury_rate), ("Haven boxes", get_haven_rate)]
+    for name, get in sources[: 2 if source == "haven" else 1]:
+        try:
+            rate, day = get(days)
+            parts.append(f"{name} {rate:.2f}% ({day:%d %b})")
+        except NoRate:
+            parts.append(f"{name} not available")
+    return ", ".join(parts)
 
 
 def automatic_range(treasury, market, short, worse=None):
