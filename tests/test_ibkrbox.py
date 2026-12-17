@@ -239,11 +239,12 @@ BOX = "--s1 7000 --s2 8000 -e 20270319 --rate-offset 0.25 "
         ("--short -r 4.5", 4.50, 4.75),
         ("-r 4.5", 4.50, 4.25),
         ("--short -l 988.50", 4.70, 4.95),
-        # 92 days after 17 December: Treasury 4.39 and box rate 4.83
-        ("--short --source treasury", 4.69, 4.94),
-        ("--source treasury", 4.69, 4.44),
-        ("--short", 4.83, 5.08),
-        ("", 4.83, 4.58),
+        # 92 days after 17 December: Treasury 4.39, premium 0.30, box rate 4.83.
+        # Automatic: the offset is how far past the market rate to go.
+        ("--short --source treasury", 4.39, 4.94),
+        ("--source treasury", 4.99, 4.44),
+        ("--short", 4.39, 5.08),
+        ("", 5.13, 4.58),
     ],
 )
 def test_rate_offset_works_from_any_starting_point(monkeypatch, args, start, end):
@@ -277,14 +278,14 @@ def test_fine_step_gets_within_a_cent_of_the_end_rate(monkeypatch):
     assert box.rate_from_price(last + D("0.01"), 1000, 122) > 4.75
 
 
-@pytest.mark.parametrize("premium, start", [(0.5, 4.89), (0, 4.39), (-0.1, 4.29)])
-def test_premium(monkeypatch, premium, start):
+@pytest.mark.parametrize("premium, end", [(0.5, 5.09), (0, 4.59), (-0.1, 4.49)])
+def test_premium(monkeypatch, premium, end):
     december(monkeypatch)
     args = f"--s1 7000 --s2 8000 -e 20270319 --short --source treasury "
     args += f"--premium {premium}"
     result, _ = run(monkeypatch, args)
-    line = next(x for x in result.output.splitlines() if x.startswith("Limit:"))
-    assert float(line.split("= ")[1].split("%")[0]) == pytest.approx(start, abs=0.02)
+    line = next(x for x in result.output.splitlines() if x.startswith("End:"))
+    assert float(line.split("= ")[1].split("%")[0]) == pytest.approx(end, abs=0.025)
 
 
 # -- Treasury --------------------------------------------------------------
@@ -334,7 +335,42 @@ def test_haven_is_used_when_treasury_agrees(monkeypatch):
     assert "Haven box rate 4.83% (16 Dec)" in result.output
     assert "= 4.69% (16 Dec)" in result.output
     assert "0.14 points apart: using Haven" in result.output
-    assert "Limit: -988.20 = 4.82% APR" in result.output
+    assert "Going from 4.39% to 5.03%" in result.output
+    assert "Start: -989.25 = 4.38% APR" in result.output
+    assert "End:   -987.70 = 5.03% APR" in result.output
+
+
+@pytest.mark.parametrize(
+    "treasury, market, short, worse, expected",
+    [
+        (4.39, 4.83, True, None, (4.39, 5.03)),  # Treasury is lower than 4.53
+        (4.60, 4.83, True, None, (4.53, 5.03)),  # Treasury is close
+        (5.00, 4.83, True, None, (4.53, 5.03)),  # Treasury is above the box rate
+        (4.39, 4.83, True, 0.4, (4.39, 5.23)),
+        (4.39, 4.83, True, 0, (4.39, 4.83)),
+        (4.39, 4.83, False, None, (5.13, 4.63)),
+        (4.39, 4.83, False, 0.1, (5.13, 4.73)),
+    ],
+)
+def test_automatic_range(treasury, market, short, worse, expected):
+    result = box.automatic_range(treasury, market, short, worse)
+    assert result == pytest.approx(expected)
+
+
+def test_widest_gap_the_check_allows_still_works(monkeypatch):
+    # Treasury 4.393, Haven 5.289: 0.596 from 4.693, and a range of 1.096 points
+    december(monkeypatch, haven=scaled(1.092))
+    result, _ = run(monkeypatch, AUTO)
+    assert result.exit_code == 0 and "Going from 4.39% to 5.49%" in result.output
+
+
+def test_an_execution_stops_at_the_end_rate(monkeypatch):
+    december(monkeypatch)
+    ib = run(monkeypatch, AUTO + "--execute")[1]
+    rates = [box.rate_from_price(p, 1000, 92) for p in ib.prices]
+    assert rates == sorted(rates) and len(ib.orders) == 1
+    # 4.3927 to 5.0329, each within one 0.021 step on the safe side
+    assert 4.371 < rates[0] <= 4.3927 and 5.011 < rates[-1] <= 5.0329
 
 
 def scaled(factor):
@@ -350,7 +386,7 @@ def test_a_wrong_haven_rate_never_sends_an_order(monkeypatch, factor):
     result, ib = run(monkeypatch, AUTO + "--execute")
     if factor in (100, 10):  # impossible rates: not used at all
         assert "not using Haven" in result.output
-        assert all(box.rate_from_price(p, 1000, 92) < 4.70 for p in ib.prices)
+        assert max(box.rate_from_price(p, 1000, 92) for p in ib.prices) <= 4.893
     else:  # possible, but Treasury disagrees
         assert result.exit_code == 1 and "one may be wrong" in result.output
         assert not ib.prices
@@ -374,7 +410,7 @@ def test_without_haven_it_says_so_and_uses_treasury(monkeypatch, haven, why):
     result, _ = run(monkeypatch, AUTO)
     assert result.exit_code == 0, result.output
     assert "WARNING: not using Haven" in result.output and why in result.output
-    assert "Limit: -988.55 = 4.67% APR" in result.output
+    assert "Going from 4.39% to 4.89%" in result.output
 
 
 @pytest.mark.parametrize(
@@ -595,6 +631,7 @@ def test_summary_without_offset_shows_one_price(monkeypatch):
         ("-a 50000 -m 2 -r 5 --offset 1 --rate-offset 0.2", "not both"),
         ("-a 50000 -m 2 -r 5 --rate-offset 25", "0<=x<=1"),
         ("-a 50000 -m 2 -r 5 --premium 0.3", "are for the automatic rate"),
+        ("-a 50000 -m 2 --offset 0.5", "Use --rate-offset"),
         ("-a 50000 -m 2 -r 5 --source haven", "are for the automatic rate"),
         ("-a 150000 -m 2 -r 5 --pair 7000/8000", "multiple of 100000"),
         ("-a 100000 -m 2 -r 5 --pair 8000/7000", "must look like"),

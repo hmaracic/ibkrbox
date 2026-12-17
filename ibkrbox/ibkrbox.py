@@ -42,6 +42,10 @@ TREASURY_SPREAD = 0.30
 # conversion to yearly compounding adds up to 0.2 at today's rates. Around a
 # premium of 0.30, this accepts -0.3 to +0.9.
 MAX_RATE_DISAGREEMENT = 0.60
+# The automatic range around the market rate, in points: how much better than it to
+# start, and how much worse to accept. Going further needs --rate-offset.
+START_BETTER = 0.30
+END_WORSE = 0.20
 # Calendar days. Enough for a weekend with a holiday on each side.
 MAX_RATE_AGE = 5
 
@@ -159,7 +163,9 @@ def offset_from_rate(
     return max(end - floor_to_tick(limit, tick), Decimal(0))
 
 
-def check_prices(prices, width, days, tick=DEFAULT_STEP):
+def check_prices(
+    prices, width, days, tick=DEFAULT_STEP, max_slippage=MAX_RATE_SLIPPAGE
+):
     """Refuse prices that are almost certainly a mistake."""
     for price in (prices[0], prices[-1]):
         if not 0 < abs(price) < Decimal(str(width)):
@@ -174,10 +180,10 @@ def check_prices(prices, width, days, tick=DEFAULT_STEP):
         )
     # The start price can be rounded to a rate up to one tick better than asked.
     one_tick = abs(rate_from_price(prices[0] + tick, width, days) - rates[0])
-    if abs(rates[1] - rates[0]) > MAX_RATE_SLIPPAGE + one_tick:
+    if abs(rates[1] - rates[0]) > max_slippage + one_tick:
         raise BoxError(
             f"the offset would move the rate from {rates[0]:.2f}% to {rates[1]:.2f}%, "
-            f"more than the {MAX_RATE_SLIPPAGE:g} point safety limit. Use a smaller "
+            f"more than the {max_slippage:g} point safety limit. Use a smaller "
             "offset"
         )
 
@@ -292,8 +298,20 @@ def get_haven_rate(days):
     return interpolate(curve, days), day
 
 
+def automatic_range(treasury, market, short, worse=None):
+    """First and last rate to try around the market rate, in percent.
+
+    Starting too good only costs time, so a loan starts at Treasury if that is
+    even lower. The end is tied to the market rate alone: a wide gap to Treasury
+    is a reason for care, not for paying more."""
+    worse = END_WORSE if worse is None else worse
+    if short:
+        return min(treasury, market - START_BETTER), market + worse
+    return market + START_BETTER, market - worse
+
+
 def get_market_rate(days, premium=TREASURY_SPREAD, source="haven"):
-    """The rate to start from when the user gives none, in percent.
+    """The Treasury yield and the box market rate, both in percent.
 
     Haven publishes real box rates, but is one small company's file. So it is
     only used when Treasury plus the premium roughly agrees. When they do not,
@@ -328,11 +346,11 @@ def get_market_rate(days, premium=TREASURY_SPREAD, source="haven"):
                     "--rate or --limit"
                 )
             print(f"They are {abs(haven - expected):.2f} points apart: using Haven")
-            return haven
+            return treasury, haven
     if treasury is None:
         raise BoxError(f"{treasury_error}. Use --rate or --limit")
     print("Using Treasury plus premium, which is only a rough guide")
-    return expected
+    return treasury, expected
 
 
 # --------------------------------------------------------------------------

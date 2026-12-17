@@ -55,7 +55,8 @@ CONTEXT_SETTINGS = dict(
 @click.option(
     "--rate-offset",
     help="same as --offset but in percentage points of rate: 0.25 goes from 4.50% "
-    "to 4.75% when borrowing, to 4.25% when lending",
+    "to 4.75% when borrowing, to 4.25% when lending. Without --rate or --limit: how "
+    f"far past the market rate to go  [default then: {box.END_WORSE}]",
     type=click.FloatRange(min=0, max=box.MAX_RATE_SLIPPAGE),
 )
 @click.option(
@@ -125,6 +126,10 @@ def run(
     tick = box.tick_for_step(step, es)
     if offset is not None and rate_offset is not None:
         raise click.UsageError("pass --offset or --rate-offset, not both")
+    if offset is not None and limit is None and rate is None:
+        raise click.UsageError(
+            "--offset needs --rate or --limit. Use --rate-offset for the automatic rate"
+        )
     if limit == 0:
         raise click.UsageError("--limit cannot be 0")
     if months is None and expiry is None:
@@ -171,9 +176,15 @@ def run(
         if s1 is None:
             s1, s2 = box.get_strikes(ib, amount, es)
         width = s2 - s1
+        max_slippage = box.MAX_RATE_SLIPPAGE
         if limit is None:
             if rate is None:
-                rate = box.get_market_rate(days, premium, source or "haven")
+                treasury, market = box.get_market_rate(days, premium, source or "haven")
+                rate, end = box.automatic_range(treasury, market, short, rate_offset)
+                print(f"Going from {rate:.2f}% to {end:.2f}%")
+                rate_offset = abs(end - rate)
+                # the end is tied to the market, so a low start is no danger
+                max_slippage = max(max_slippage, rate_offset)
             limit = box.price_from_rate(rate, width, days)
         limit = -abs(limit) if short else abs(limit)
         if rate_offset is not None:
@@ -183,7 +194,7 @@ def run(
                 limit, rate, rate_offset, width, days, tick
             )
         prices = box.price_ladder(limit, offset, step, tick)
-        box.check_prices(prices, width, days, tick)
+        box.check_prices(prices, width, days, tick, max_slippage)
 
         multiplier = 50 if es else 100
 

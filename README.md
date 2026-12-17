@@ -48,7 +48,7 @@ This starts at 989.00 and gives way to 988.50 at most.
 ```code
 ibkrbox --short --s1 7000 --s2 8000 -e 20270319 --rate 4.5 --rate-offset 0.25
 ```
-This starts at 4.50% and goes to 4.75% at most. When lending, it goes down to 4.25% instead. `--rate-offset` also works with `--limit`, and with the automatic Treasury rate. The price moves 0.05 at a time, so long terms take many steps: the summary shows how many and how long that can take. Use `--step` to change that: larger is faster, smaller can get a slightly better price. SPX boxes allow steps down to 0.01. The last price is always tried, even if the last step is shorter.
+This starts at 4.50% and goes to 4.75% at most. When lending, it goes down to 4.25% instead. `--rate-offset` also works with `--limit`. The price moves 0.05 at a time, so long terms take many steps: the summary shows how many and how long that can take. Use `--step` to change that: larger is faster, smaller can get a slightly better price. SPX boxes allow steps down to 0.01. The last price is always tried, even if the last step is shorter.
 
 ## How rates are calculated
 `price = width / (1 + rate) ^ (days / 365)`, where `days` are calendar days from today (in New York) to expiry. This is the EU APR convention, before commissions. The simple, non-compounded rate is shown next to it for comparison with sites that use that.
@@ -59,6 +59,15 @@ Without `--rate` or `--limit`, the rate comes from [Haven's published SPX box ra
 - They differ by at most 0.60 points: the Haven rate is used.
 - They differ by more, or Treasury cannot be read: it stops and asks for `--rate` or `--limit`.
 - Haven cannot be read, is more than 5 days old, or has impossible rates: it warns, and uses Treasury plus the premium.
+
+It then tries a range around that market rate, and stops at the first fill:
+
+| | Starts at | Ends at |
+|---|---|---|
+| Borrowing | market - 0.30, or Treasury if that is lower | market + 0.20 |
+| Lending | market + 0.30 | market - 0.20 |
+
+It never goes past the end on its own. `--rate-offset 0.4` moves the end to 0.40 past the market rate. A long range over a long term takes many steps: use a larger `--step`.
 
 `--source treasury` skips Haven. Either way it is the previous day's market, so compare with recent trades.
 
