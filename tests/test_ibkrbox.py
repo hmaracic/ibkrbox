@@ -29,6 +29,20 @@ class FakeTrade:
         return self.orderStatus.status == "Disconnected"
 
 
+# As IBKR does it: options are listed under their last trading day, and only the
+# symbol has the expiry, usually the day after.
+LISTED = {
+    "20261116": "261117",
+    "20261217": "261218",
+    "20270114": "270115",
+    "20270218": "270219",
+    "20270318": "270319",
+    "20270616": "270617",
+    "20271216": "271217",
+    "20300619": "300621",  # two days, with a holiday in between
+}
+
+
 class FakeIB:
     """Keeps at most what TWS would: orders by id, each with its price history."""
 
@@ -42,11 +56,22 @@ class FakeIB:
     def qualifyContracts(self, *contracts):
         for i, c in enumerate(contracts):
             c.conId = i + 1
-        return [None if c.strike in self.unknown else c for c in contracts]
+        result = []
+        for c in contracts:
+            listed = c.lastTradeDateOrContractMonth
+            known = c.strike not in self.unknown
+            if c.secType == "OPT":
+                known = known and listed in LISTED
+                strike = f"{int(c.strike * 1000):08}"
+                c.localSymbol = f"SPX   {LISTED.get(listed)}{c.right}{strike}"
+            result.append(c if known else None)
+        return result
 
     def reqSecDefOptParams(self, *_):
-        days = ["20261117", "20261218", "20270115", "20270219"]
-        return [NS(tradingClass="SPX", exchange="SMART", expirations=days)]
+        return [
+            NS(tradingClass="SPXW", exchange="SMART", expirations=["20270319"]),
+            NS(tradingClass="SPX", exchange="SMART", expirations=list(LISTED)),
+        ]
 
     def reqContractDetails(self, _):
         return [ContractDetails(timeZoneId="US/Eastern", liquidHours=self.hours)]
@@ -94,6 +119,7 @@ CSV = """Date,"1 Mo","1.5 Month","2 Mo","3 Mo","4 Mo","6 Mo","1 Yr","2 Yr","3 Yr
 12/16/2026,4.30,4.34,4.40,4.39,4.50,4.58,4.69,4.71,4.70
 """
 HAVEN = """date,tenor_days,rate,confidence
+meta,sourceAsOf,2026-12-15,lastCheckedAt,2026-12-16T20:50:02.387Z,freshness,fresh
 2026-12-16,30,0.04539713,trade
 2026-12-16,90,0.04651551,trade
 2026-12-16,180,0.04826209,trade
@@ -380,7 +406,7 @@ def test_an_execution_stops_at_the_end_rate(monkeypatch):
 
 def scaled(factor):
     lines = [line.split(",") for line in HAVEN.splitlines()]
-    for line in lines[1:]:
+    for line in lines[2:]:
         line[2] = str(float(line[2]) * factor)
     return "\n".join(",".join(line) for line in lines)
 
@@ -444,6 +470,51 @@ def test_rates_survive_a_long_weekend_but_not_a_week(monkeypatch):
     for day, ok in ((21, True), (22, False)):
         december(monkeypatch, day=date(2026, 12, day))
         assert (run(monkeypatch, AUTO)[0].exit_code == 0) is ok
+
+
+# -- expiry dates ----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "args, expiry, days",
+    [
+        ("-e 20271217", "20271217", 365),  # the expiry
+        ("-e 20271216", "20271217", 365),  # IBKR's date for the same options
+        ("-m 12", "20271217", 365),
+        ("-m 3", "20270319", 92),
+        ("-e 20270617", "20270617", 182),
+        ("-e 20300621", "20300621", 1282),
+    ],
+)
+def test_the_real_expiry_is_used_for_days_and_rates(monkeypatch, args, expiry, days):
+    december(monkeypatch)
+    result, _ = run(monkeypatch, f"--s1 7000 --s2 8000 --short -r 5 {args}")
+    assert result.exit_code == 0, result.output
+    assert f"box, {expiry}, {days} days" in result.output
+    price = -box.price_from_rate(5, 1000, days)
+    assert f"Limit: {box.floor_to_tick(price)} = " in result.output
+
+
+@pytest.mark.parametrize("expiry", ["20271215", "20271218", "20271224", "20270326"])
+def test_a_date_without_monthly_options_is_refused(monkeypatch, expiry):
+    december(monkeypatch)
+    args = f"--s1 7000 --s2 8000 --short -r 5 -e {expiry} --execute"
+    result, ib = run(monkeypatch, args)
+    assert result.exit_code == 1 and not ib.prices
+    assert f"{expiry}" in result.output and "IBKR" in result.output
+
+
+@pytest.mark.parametrize(
+    "symbols",
+    [
+        ["", "", "", ""],
+        ["SPX   271217C07000000"] * 3 + ["SPX   271224P08000000"],
+        ["SPX   271217C07000000"] * 3 + ["ESZ7 P8000"],
+    ],
+)
+def test_unclear_symbols_are_refused(symbols):
+    with pytest.raises(box.BoxError):
+        box.get_real_expiry([NS(localSymbol=x) for x in symbols])
 
 
 # -- strikes ---------------------------------------------------------------
@@ -526,7 +597,7 @@ def test_ctrl_c_cancels(monkeypatch):
 
 def test_legs(monkeypatch):
     for short, actions in ((True, "SELL BUY BUY SELL"), (False, "BUY SELL SELL BUY")):
-        bag, legs = box.build_box(FakeIB(), "20270115", 6500, 7000, short)
+        bag, legs = box.build_box(FakeIB(), "20270114", 6500, 7000, short)
         assert [leg.action for leg in bag.comboLegs] == actions.split()
         assert [(o.strike, o.right) for _, o in legs] == [
             (6500, "C"), (6500, "P"), (7000, "C"), (7000, "P"),
@@ -558,9 +629,11 @@ def test_the_whole_order_that_reaches_tws(monkeypatch, short, es, actions, price
     assert (order.totalQuantity, order.account) == (3, "U123")
     assert ib.slept == 7 + 1  # 7s at the price, 1s after the cancel
 
+    asked = [o for o in asked if o.secType != "IND"]
     names = ("ES", "EW", "CME", "FOP") if es else ("SPX", "SPX", "SMART", "OPT")
     assert {(o.symbol, o.tradingClass, o.exchange, o.secType) for o in asked} == {names}
-    assert {o.lastTradeDateOrContractMonth for o in asked} == {"20270115"}
+    listed = "20270115" if es else "20270114"
+    assert {o.lastTradeDateOrContractMonth for o in asked} == {listed}
     assert (ib.bag.symbol, ib.bag.secType, ib.bag.currency) == (names[0], "BAG", "USD")
     assert [leg.action for leg in ib.bag.comboLegs] == actions.split()
     assert [leg.conId for leg in ib.bag.comboLegs] == [o.conId for o in asked]

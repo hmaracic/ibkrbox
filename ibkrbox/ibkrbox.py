@@ -262,6 +262,7 @@ def parse_haven_csv(text):
     rows = [
         (date.fromisoformat(r["date"]), float(r["tenor_days"]), float(r["rate"]))
         for r in csv.DictReader(io.StringIO(text))
+        if r["date"] != "meta"  # a line about the file itself
     ]
     if not rows:
         return None, []
@@ -456,16 +457,55 @@ def qualify_spx(ib):
     return spx
 
 
-def get_expiry(ib, months):
-    """The monthly SPX expiry closest to this many months away."""
+def get_spx_dates(ib):
+    """The dates IBKR lists monthly SPX options under, from tomorrow on.
+
+    These are last trading days. The options settle at the next day's open, so a
+    box that expires on Friday 17 December is listed under Thursday the 16th."""
     spx = qualify_spx(ib)
     chains = ib.reqSecDefOptParams(spx.symbol, "", spx.secType, spx.conId)
     for chain in chains:
         if chain.tradingClass == "SPX" and chain.exchange == "SMART":
-            future = [e for e in chain.expirations if parse_expiry(e) > today()]
-            if future:
-                return min(future, key=lambda e: abs(months * 30 - days_to(e)))
-    raise BoxError("no SPX expiry found, pass one with --expiry")
+            dates = sorted(e for e in chain.expirations if parse_expiry(e) > today())
+            if dates:
+                return dates
+    raise BoxError("IBKR lists no monthly SPX options")
+
+
+def get_expiry(ib, months):
+    """IBKR's date for the monthly SPX box closest to this many months away."""
+    return min(get_spx_dates(ib), key=lambda e: abs(months * 30 - days_to(e)))
+
+
+def find_ibkr_date(ib, expiry):
+    """IBKR's date for the monthly SPX options that expire on `expiry`.
+
+    IBKR's own date is accepted too. get_real_expiry() checks the result."""
+    wanted = parse_expiry(expiry)
+    dates = get_spx_dates(ib)
+    for listed in reversed(dates):
+        # a holiday can make it more than one day
+        if 0 <= (wanted - parse_expiry(listed)).days <= 3:
+            return listed
+    near = sorted(dates, key=lambda e: abs((wanted - parse_expiry(e)).days))[:4]
+    raise BoxError(
+        f"IBKR lists no monthly SPX options expiring on {expiry}. The closest stop "
+        f"trading on {', '.join(sorted(near))}, and expire the next trading day"
+    )
+
+
+def get_real_expiry(options):
+    """The expiry in SPX option symbols such as 'SPX   271217C07000000'."""
+    found = {
+        match[1] if (match := re.match(r"SPXW? +(\d{6})[CP]", o.localSymbol)) else None
+        for o in options
+    }
+    if len(found) != 1 or None in found:
+        raise BoxError(
+            "could not read the expiry from IBKR's option symbols: "
+            f"{[o.localSymbol for o in options]}"
+        )
+    return f"20{found.pop()}"
 
 
 def get_expiry_es(ib, months):
@@ -541,7 +581,7 @@ def build_box(ib, expiry, strike1, strike2, short=False, is_future=False):
     missing = [f"{w.strike:g}{w.right}" for w, o in zip(wanted, options) if not o]
     if missing or len(options) != 4:
         raise BoxError(
-            f"IBKR lists no {symbol} {trading_class} option for {expiry} "
+            f"IBKR lists no {symbol} option (class {trading_class}) for {expiry} "
             f"{', '.join(missing)}. Check the expiry and strikes"
         )
     legs = [

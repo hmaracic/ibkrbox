@@ -71,6 +71,9 @@ It never goes past the end on its own. `--rate-offset 0.4` moves the end to 0.40
 
 `--source treasury` skips Haven. Either way it is the previous day's market, so compare with recent trades.
 
+## Expiry dates
+`--expiry` is the day the options expire, normally the third Friday of a month. IBKR lists these options under the trading day before, because that is when trading stops. The tool translates the date, and reads the expiry back from the symbols IBKR returns before it calculates anything.
+
 ## How strikes are chosen
 For a multiple of $100,000, `--amount` uses as many 7000/8000 boxes as needed. That is the pair market makers quote directly in [Cboe's Quoted Spread Book](https://www.cboe.com/us/options/market_statistics/symbol_reference/quoted_spread_book/) since 13 July 2026. Cboe changes it as the index moves, so check it, and use `--pair` if it has changed.
 

@@ -177,12 +177,23 @@ def run(
 
     ib = box.get_ib(ip, port, acc)
     try:
-        if not expiry:
-            expiry = box.get_expiry_es(ib, months) if es else box.get_expiry(ib, months)
-        days = box.days_to(expiry)
+        if es:
+            listed = expiry or box.get_expiry_es(ib, months)
+        elif expiry:
+            listed = box.find_ibkr_date(ib, expiry)
+        else:
+            listed = box.get_expiry(ib, months)
         if s1 is None:
             s1, s2 = box.get_strikes(ib, amount, es)
         width = s2 - s1
+        bag, legs = box.build_box(ib, listed, s1, s2, short, es)
+        real = listed if es else box.get_real_expiry([option for _, option in legs])
+        if expiry and expiry not in (listed, real):
+            raise box.BoxError(
+                f"asked for expiry {expiry}, but IBKR's options expire on {real}"
+            )
+        expiry = real
+        days = box.days_to(expiry)
         max_slippage = box.MAX_RATE_SLIPPAGE
         if limit is None:
             if rate is None:
@@ -211,7 +222,6 @@ def run(
                 f"({box.simple_rate_from_price(price, width, days):.2f}% simple)"
             )
 
-        bag, legs = box.build_box(ib, expiry, s1, s2, short, es)
         print(f"\n{quantity} x {bag.symbol} {s1:g}/{s2:g} box, {expiry}, {days} days")
         for action, option in legs:
             print(f"  {action:4} {option.strike:g} {option.right}")
