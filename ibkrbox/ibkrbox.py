@@ -11,7 +11,7 @@ import io
 import math
 import re
 import urllib.request
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import ROUND_FLOOR, Decimal
 from zoneinfo import ZoneInfo
 
@@ -37,6 +37,24 @@ MAX_RATE = 15.0
 MAX_RATE_SLIPPAGE = 1.0
 MAX_OFFSET_FRACTION = Decimal("0.05")
 TREASURY_SPREAD = 0.30
+# On 80% of days in 2012-2025, 3-month box rates were 0.02 to 0.64 above Treasury,
+# and less for longer terms (haven.finance/learn/box-spreads-vs-treasuries). The
+# conversion to yearly compounding adds up to 0.2 at today's rates. Around a
+# premium of 0.30, this accepts -0.3 to +0.9.
+MAX_RATE_DISAGREEMENT = 0.60
+# Calendar days. Enough for a weekend with a holiday on each side.
+MAX_RATE_AGE = 5
+
+# The box market makers quote directly in Cboe's Quoted Spread Book, for the next
+# monthly, quarterly and December expiries. Cboe changes it as the index moves.
+QUOTED_STRIKES = (7000, 8000)
+QUOTED_SINCE = "13 July 2026"
+QUOTED_URL = (
+    "https://www.cboe.com/us/options/market_statistics/symbol_reference/"
+    "quoted_spread_book/"
+)
+
+HAVEN_URL = "https://haven.finance/rates/haven-spx-box-rates.csv"
 
 TREASURY_URL = (
     "https://home.treasury.gov/resource-center/data-chart-center/interest-rates/"
@@ -165,33 +183,65 @@ def check_prices(prices, width, days, tick=DEFAULT_STEP):
 
 
 # --------------------------------------------------------------------------
-# Treasury rates
+# Market rates
 # --------------------------------------------------------------------------
 
 
+class NoRate(BoxError):
+    """A source of rates could not be used."""
+
+
+def download(url):
+    request = urllib.request.Request(url, headers={"User-Agent": "ibkrbox"})
+    with urllib.request.urlopen(request, timeout=20) as response:
+        return response.read().decode("utf-8-sig")
+
+
+def download_treasury(month):
+    return download(TREASURY_URL.format(month=month))
+
+
+def download_haven():
+    return download(HAVEN_URL)
+
+
 def parse_treasury_csv(text):
-    """Newest row of Treasury's CSV as a sorted list of (days, percent).
+    """Newest row of Treasury's CSV: its date, and sorted (days, percent).
 
     Columns are found by name, so Treasury can add maturities."""
-    rows = list(csv.DictReader(io.StringIO(text)))
+    rows = {
+        datetime.strptime(row["Date"], "%m/%d/%Y").date(): row
+        for row in csv.DictReader(io.StringIO(text))
+    }
     if not rows:
-        return []
-    newest = max(rows, key=lambda r: datetime.strptime(r["Date"], "%m/%d/%Y"))
+        return None, []
+    newest = max(rows)
     curve = []
-    for name, value in newest.items():
+    for name, value in rows[newest].items():
         found = re.fullmatch(r"([\d.]+)\s*(Mo|Month|Yr|Year)s?", (name or "").strip())
         if found and value:
             unit = 365 / 12 if found[2].startswith("Mo") else 365
             curve.append((float(found[1]) * unit, float(value)))
-    return sorted(curve)
+    return newest, sorted(curve)
 
 
-def download_treasury(month):
-    request = urllib.request.Request(
-        TREASURY_URL.format(month=month), headers={"User-Agent": "ibkrbox"}
+def parse_haven_csv(text):
+    """Newest day of Haven's SPX box rates: its date, and sorted (days, percent).
+
+    Haven compounds daily over a 360-day year. Converted here to the yearly
+    compounded rate used everywhere else."""
+    rows = [
+        (date.fromisoformat(r["date"]), float(r["tenor_days"]), float(r["rate"]))
+        for r in csv.DictReader(io.StringIO(text))
+    ]
+    if not rows:
+        return None, []
+    newest = max(day for day, _, _ in rows)
+    return newest, sorted(
+        (days, ((1 + rate / 360) ** 365 - 1) * 100)
+        for day, days, rate in rows
+        if day == newest
     )
-    with urllib.request.urlopen(request, timeout=20) as response:
-        return response.read().decode("utf-8-sig")
 
 
 def interpolate(curve, days):
@@ -203,21 +253,86 @@ def interpolate(curve, days):
     return curve[-1][1]
 
 
-def get_rate(days):
-    """Treasury yield for this many days, in percent."""
-    day = today()
-    previous = date(day.year - (day.month == 1), (day.month - 2) % 12 + 1, 1)
+def check_curve(name, day, curve, days):
+    """Refuse rates that are missing, old, absurd or for shorter terms."""
+    if not curve:
+        raise NoRate(f"{name} has no rates")
+    age = (today() - day).days
+    if not 0 <= age <= MAX_RATE_AGE:
+        raise NoRate(f"{name} rates are from {day:%d %b %Y}")
+    if not all(0 < rate < MAX_RATE for _, rate in curve):
+        raise NoRate(f"{name} has a rate outside 0-{MAX_RATE:g}%")
+    if days > curve[-1][0] + 31:
+        raise NoRate(f"{name} has no rate for {days} days")
+
+
+def get_treasury_rate(days):
+    """Treasury yield for this many days, in percent, and its date."""
+    this_month = today()
+    last_month = this_month.replace(day=1) - timedelta(days=1)
     try:
         # Early in a month the new file can still be empty.
-        for month in (day, previous):
-            curve = parse_treasury_csv(download_treasury(month.strftime("%Y%m")))
+        for month in (this_month, last_month):
+            day, curve = parse_treasury_csv(download_treasury(f"{month:%Y%m}"))
             if curve:
-                return interpolate(curve, days)
-    except (OSError, ValueError, KeyError) as error:
-        raise BoxError(
-            f"could not read Treasury rates ({error}). Use --rate or --limit"
-        ) from error
-    raise BoxError("Treasury published no rates. Use --rate or --limit")
+                break
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise NoRate(f"could not read Treasury rates ({error})") from error
+    check_curve("Treasury", day, curve, days)
+    return interpolate(curve, days), day
+
+
+def get_haven_rate(days):
+    """SPX box rate for this many days, in percent, and its date."""
+    try:
+        day, curve = parse_haven_csv(download_haven())
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise NoRate(f"could not read Haven box rates ({error})") from error
+    check_curve("Haven", day, curve, days)
+    return interpolate(curve, days), day
+
+
+def get_market_rate(days, premium=TREASURY_SPREAD, source="haven"):
+    """The rate to start from when the user gives none, in percent.
+
+    Haven publishes real box rates, but is one small company's file. So it is
+    only used when Treasury plus the premium roughly agrees. When they do not,
+    there is no way to tell which is wrong, and the user has to decide."""
+    treasury = treasury_error = None
+    try:
+        treasury, day = get_treasury_rate(days)
+        expected = treasury + premium
+        print(
+            f"Treasury {treasury:.2f}% {premium:+.2f} premium = {expected:.2f}% "
+            f"({day:%d %b})"
+        )
+    except NoRate as error:
+        treasury_error = error
+    if source == "haven":
+        try:
+            haven, day = get_haven_rate(days)
+        except NoRate as error:
+            print(f"WARNING: not using Haven: {error}")
+        else:
+            print(f"Haven box rate {haven:.2f}% ({day:%d %b})")
+            if treasury is None:
+                raise BoxError(
+                    f"the Haven rate could not be checked: {treasury_error}. "
+                    "Use --rate or --limit"
+                )
+            if abs(haven - expected) > MAX_RATE_DISAGREEMENT:
+                raise BoxError(
+                    f"Haven ({haven:.2f}%) and Treasury plus premium "
+                    f"({expected:.2f}%) are more than {MAX_RATE_DISAGREEMENT:g} "
+                    "points apart, so one may be wrong. Look at recent trades and use "
+                    "--rate or --limit"
+                )
+            print(f"They are {abs(haven - expected):.2f} points apart: using Haven")
+            return haven
+    if treasury is None:
+        raise BoxError(f"{treasury_error}. Use --rate or --limit")
+    print("Using Treasury plus premium, which is only a rough guide")
+    return expected
 
 
 # --------------------------------------------------------------------------
@@ -300,6 +415,14 @@ def width_from_amount(amount, is_future=False):
             f"--amount must be a multiple of {500 if is_future else 1000}"
         )
     return int(width)
+
+
+def parse_pair(text):
+    """'7000/8000' as two strikes."""
+    found = re.fullmatch(r"(\d+)/(\d+)", text)
+    if not found or int(found[1]) >= int(found[2]):
+        raise BoxError(f"--pair must look like 7000/8000, got {text!r}")
+    return int(found[1]), int(found[2])
 
 
 def get_strikes(ib, amount, is_future=False):

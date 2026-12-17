@@ -34,7 +34,7 @@ CONTEXT_SETTINGS = dict(
 @click.option("--s1", help="first (lower) strike", type=float)
 @click.option("--s2", help="second (higher) strike", type=float)
 @click.option("-r", "--rate", help="rate to use, percent, compounded yearly", type=float)
-@click.option("-a", "--amount", help="amount repaid per contract", type=int)
+@click.option("-a", "--amount", help="amount repaid, per --quantity", type=int)
 @click.option("-m", "--months", help="duration in months", type=click.IntRange(min=0))
 @click.option("-e", "--expiry", help="contract expiry to use, YYYYMMDD", type=str)
 @click.option("--acc", default="", help="account id to use", type=str)
@@ -67,10 +67,24 @@ CONTEXT_SETTINGS = dict(
     type=float,
 )
 @click.option(
+    "--source",
+    help="where the rate comes from when neither --rate nor --limit is given. "
+    "haven: published SPX box rates, checked against Treasury plus --premium. "
+    "treasury: only Treasury plus --premium  [default: haven]",
+    type=click.Choice(["haven", "treasury"]),
+)
+@click.option(
     "--premium",
-    help="percentage points to add to the Treasury rate, when neither --rate nor "
-    f"--limit is given  [default: {box.TREASURY_SPREAD}]",
+    help="percentage points boxes are expected to be above Treasury"
+    f"  [default: {box.TREASURY_SPREAD}]",
     type=click.FloatRange(min=-1, max=5),
+)
+@click.option(
+    "--pair",
+    help="strikes to use when --amount is a multiple of their width, as several "
+    "boxes if needed. The default is the pair Cboe market makers quote  "
+    f"[default: {box.QUOTED_STRIKES[0]}/{box.QUOTED_STRIKES[1]}]",
+    type=str,
 )
 @click.option(
     "-q",
@@ -96,13 +110,16 @@ def cli(**options):
 def run(
     ip, port, s1, s2, rate, amount, months, expiry, limit, quantity, short, es,
     execute, acc, timeout, offset, rate_offset, step, premium,
+    source, pair,
 ):  # fmt: skip
     if limit is not None and rate is not None:
         raise click.UsageError("pass --limit or --rate, not both")
-    if premium is not None and (limit is not None or rate is not None):
-        raise click.UsageError(
-            "--premium is only for the Treasury rate, not with --rate or --limit"
-        )
+    if limit is not None or rate is not None:
+        if premium is not None or source is not None:
+            raise click.UsageError(
+                "--premium and --source are for the automatic rate, not with --rate "
+                "or --limit"
+            )
     if premium is None:
         premium = box.TREASURY_SPREAD
     tick = box.tick_for_step(step, es)
@@ -127,6 +144,22 @@ def run(
                 f"strikes {s1:g}/{s2:g} do not match --amount {amount}, "
                 f"which needs them {width} apart"
             )
+    if pair is not None and (es or amount is None or s1 is not None):
+        raise click.UsageError("--pair needs --amount, without --s1, --s2 or --es")
+    if s1 is None and not es:
+        low, high = box.parse_pair(pair) if pair else box.QUOTED_STRIKES
+        if width % (high - low) == 0:
+            s1, s2 = low, high
+            quantity *= width // (high - low)
+            if not pair:
+                print(
+                    f"Strikes {low}/{high}: the pair quoted at Cboe since "
+                    f"{box.QUOTED_SINCE}. Check that it still is: {box.QUOTED_URL}"
+                )
+        elif pair:
+            raise click.UsageError(
+                f"--amount must be a multiple of {(high - low) * 100} for {pair}"
+            )
     if s1 is not None and s1 >= s2:
         raise click.UsageError("--s1 must be lower than --s2")
 
@@ -140,9 +173,7 @@ def run(
         width = s2 - s1
         if limit is None:
             if rate is None:
-                treasury = box.get_rate(days)
-                rate = treasury + premium
-                print(f"Treasury rate {treasury:.2f}% {premium:+.2f} premium")
+                rate = box.get_market_rate(days, premium, source or "haven")
             limit = box.price_from_rate(rate, width, days)
         limit = -abs(limit) if short else abs(limit)
         if rate_offset is not None:

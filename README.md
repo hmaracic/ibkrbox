@@ -53,7 +53,19 @@ This starts at 4.50% and goes to 4.75% at most. When lending, it goes down to 4.
 ## How rates are calculated
 `price = width / (1 + rate) ^ (days / 365)`, where `days` are calendar days from today (in New York) to expiry. This is the EU APR convention, before commissions. The simple, non-compounded rate is shown next to it for comparison with sites that use that.
 
-Without `--rate` or `--limit`, the rate is the Treasury yield for that term plus 0.30, or plus `--premium`. That is a rough guide: check it against recent trades.
+### Automatic rate
+Without `--rate` or `--limit`, the rate comes from [Haven's published SPX box rates](https://haven.finance/rates), converted to the convention above. It is checked against the Treasury yield for the same term plus 0.30 (change that with `--premium`):
+
+- They differ by at most 0.60 points: the Haven rate is used.
+- They differ by more, or Treasury cannot be read: it stops and asks for `--rate` or `--limit`.
+- Haven cannot be read, is more than 5 days old, or has impossible rates: it warns, and uses Treasury plus the premium.
+
+`--source treasury` skips Haven. Either way it is the previous day's market, so compare with recent trades.
+
+## How strikes are chosen
+For a multiple of $100,000, `--amount` uses as many 7000/8000 boxes as needed. That is the pair market makers quote directly in [Cboe's Quoted Spread Book](https://www.cboe.com/us/options/market_statistics/symbol_reference/quoted_spread_book/) since 13 July 2026. Cboe changes it as the index moves, so check it, and use `--pair` if it has changed.
+
+Other amounts use strikes around the current index level, which are not that quoted pair. `--s1` and `--s2` always override.
 
 ## Safety checks
 The tool does not send orders outside regular trading hours, because the price would give way with nobody there to fill it. It also refuses a price that implies more than 15% a year, an offset over 5% of the price, and an offset that moves the rate by more than 1 percentage point.

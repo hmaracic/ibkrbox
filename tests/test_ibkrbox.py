@@ -83,6 +83,39 @@ def fixed_day(monkeypatch):
     monkeypatch.setattr(box, "now", lambda: OPEN)
 
 
+# Real rows, published by Treasury and Haven on 15 and 16 December 2026.
+CSV = """Date,"1 Mo","1.5 Month","2 Mo","3 Mo","4 Mo","6 Mo","1 Yr","2 Yr","3 Yr"
+12/15/2026,4.30,4.34,4.39,4.39,4.49,4.58,4.67,4.67,4.66
+12/16/2026,4.30,4.34,4.40,4.39,4.50,4.58,4.69,4.71,4.70
+"""
+HAVEN = """date,tenor_days,rate,confidence
+2026-12-16,30,0.04539713,trade
+2026-12-16,90,0.04651551,trade
+2026-12-16,180,0.04826209,trade
+2026-12-16,365,0.05046797,trade
+2026-12-16,730,0.05029467,trade
+2026-12-16,1095,0.05009169,trade
+2026-12-15,30,0.04548672,trade
+2026-12-15,365,0.05034493,trade
+"""
+
+
+def december(monkeypatch, haven=HAVEN, treasury=CSV, day=date(2026, 12, 17)):
+    """The day after the sample rates; an Exception stands for a failed download."""
+
+    def serve(content):
+        def download(*_):
+            if isinstance(content, Exception):
+                raise content
+            return content
+
+        return download
+
+    monkeypatch.setattr(box, "today", lambda: day)
+    monkeypatch.setattr(box, "download_treasury", serve(treasury))
+    monkeypatch.setattr(box, "download_haven", serve(haven))
+
+
 def run(monkeypatch, args, ib=None):
     ib = ib or FakeIB()
     monkeypatch.setattr(box, "get_ib", lambda *_: ib)
@@ -205,13 +238,16 @@ BOX = "--s1 7000 --s2 8000 -e 20270319 --rate-offset 0.25 "
     [
         ("--short -r 4.5", 4.50, 4.75),
         ("-r 4.5", 4.50, 4.25),
-        ("--short -l 985.50", 4.46, 4.71),
-        ("--short", 4.80, 5.05),  # Treasury, 4.50 for 4 months, plus 0.30
-        ("", 4.80, 4.55),
+        ("--short -l 988.50", 4.70, 4.95),
+        # 92 days after 17 December: Treasury 4.39 and box rate 4.83
+        ("--short --source treasury", 4.69, 4.94),
+        ("--source treasury", 4.69, 4.44),
+        ("--short", 4.83, 5.08),
+        ("", 4.83, 4.58),
     ],
 )
 def test_rate_offset_works_from_any_starting_point(monkeypatch, args, start, end):
-    monkeypatch.setattr(box, "download_treasury", lambda _: CSV)
+    december(monkeypatch)
     result, _ = run(monkeypatch, BOX + args)
     assert result.exit_code == 0, result.output
     rates = [
@@ -219,7 +255,8 @@ def test_rate_offset_works_from_any_starting_point(monkeypatch, args, start, end
         for line in result.output.splitlines()
         if line.startswith(("Start:", "End:"))
     ]
-    assert rates == pytest.approx([start, end], abs=0.02)
+    # one price step is 0.021% here, and prices are rounded by up to one step
+    assert rates == pytest.approx([start, end], abs=0.025)
     assert "Steps: " in result.output
 
 
@@ -240,10 +277,11 @@ def test_fine_step_gets_within_a_cent_of_the_end_rate(monkeypatch):
     assert box.rate_from_price(last + D("0.01"), 1000, 122) > 4.75
 
 
-@pytest.mark.parametrize("premium, start", [(0.5, 5.00), (0, 4.50), (-0.1, 4.40)])
+@pytest.mark.parametrize("premium, start", [(0.5, 4.89), (0, 4.39), (-0.1, 4.29)])
 def test_premium(monkeypatch, premium, start):
-    monkeypatch.setattr(box, "download_treasury", lambda _: CSV)
-    args = f"--s1 7000 --s2 8000 -e 20270319 --short --premium {premium}"
+    december(monkeypatch)
+    args = f"--s1 7000 --s2 8000 -e 20270319 --short --source treasury "
+    args += f"--premium {premium}"
     result, _ = run(monkeypatch, args)
     line = next(x for x in result.output.splitlines() if x.startswith("Limit:"))
     assert float(line.split("= ")[1].split("%")[0]) == pytest.approx(start, abs=0.02)
@@ -251,15 +289,9 @@ def test_premium(monkeypatch, premium, start):
 
 # -- Treasury --------------------------------------------------------------
 
-CSV = """Date,"1 Mo","1.5 Month","2 Mo","3 Mo","4 Mo","6 Mo","1 Yr","2 Yr","3 Yr"
-12/15/2026,4.30,4.34,4.39,4.39,4.49,4.58,4.67,4.67,4.66
-12/16/2026,4.30,4.34,4.40,4.39,4.50,4.58,4.69,4.71,4.70
-"""
-
-
 def test_treasury_columns_are_read_by_name_and_newest_row_wins():
-    curve = box.parse_treasury_csv(CSV)
-    assert len(curve) == 9
+    day, curve = box.parse_treasury_csv(CSV)
+    assert day == date(2026, 12, 16) and len(curve) == 9
     assert box.interpolate(curve, 365) == pytest.approx(4.69)
     assert box.interpolate(curve, 547.5) == pytest.approx(4.70)
     assert box.interpolate(curve, 1) == 4.30
@@ -275,8 +307,128 @@ def test_treasury_uses_last_month_when_this_one_is_empty(monkeypatch):
 
     monkeypatch.setattr(box, "today", lambda: date(2027, 1, 1))
     monkeypatch.setattr(box, "download_treasury", download)
-    assert box.get_rate(365) == pytest.approx(4.69)
+    monkeypatch.setattr(box, "MAX_RATE_AGE", 99)
+    rate, day = box.get_treasury_rate(365)
+    assert rate == pytest.approx(4.69) and day == date(2026, 12, 16)
     assert asked == ["202701", "202612"]
+
+
+# -- Haven, and its check against Treasury ---------------------------------
+
+
+def test_haven_rates_are_converted_to_the_rate_used_everywhere_else():
+    day, curve = box.parse_haven_csv(HAVEN)
+    assert day == date(2026, 12, 16)
+    # what 1000 grows to in 90 days under Haven's own convention
+    grown = 1000 * (1 + 0.04651551 / 360) ** 90
+    assert box.rate_from_price(1000, grown, 90) == pytest.approx(curve[1][1])
+    assert [round(rate, 2) for _, rate in curve] == [4.71, 4.83, 5.01, 5.25, 5.23, 5.21]
+
+
+AUTO = "--s1 7000 --s2 8000 -e 20270319 --short "
+
+
+def test_haven_is_used_when_treasury_agrees(monkeypatch):
+    december(monkeypatch)
+    result, _ = run(monkeypatch, AUTO)
+    assert "Haven box rate 4.83% (16 Dec)" in result.output
+    assert "= 4.69% (16 Dec)" in result.output
+    assert "0.14 points apart: using Haven" in result.output
+    assert "Limit: -988.20 = 4.82% APR" in result.output
+
+
+def scaled(factor):
+    lines = [line.split(",") for line in HAVEN.splitlines()]
+    for line in lines[1:]:
+        line[2] = str(float(line[2]) * factor)
+    return "\n".join(",".join(line) for line in lines)
+
+
+@pytest.mark.parametrize("factor", [100, 10, 1.2, 0.8, 0.01])
+def test_a_wrong_haven_rate_never_sends_an_order(monkeypatch, factor):
+    december(monkeypatch, haven=scaled(factor))
+    result, ib = run(monkeypatch, AUTO + "--execute")
+    if factor in (100, 10):  # impossible rates: not used at all
+        assert "not using Haven" in result.output
+        assert all(box.rate_from_price(p, 1000, 92) < 4.70 for p in ib.prices)
+    else:  # possible, but Treasury disagrees
+        assert result.exit_code == 1 and "one may be wrong" in result.output
+        assert not ib.prices
+
+
+@pytest.mark.parametrize(
+    "haven, why",
+    [
+        (OSError("no network"), "no network"),
+        ("<html>we moved</html>", "Haven has no rates"),
+        ("date,tenor_days,rate\n2026-12-16,90,n/a", "could not read"),
+        ("date,tenor,rate\n2026-12-16,90,0.0465", "could not read"),
+        (HAVEN.splitlines()[0], "Haven has no rates"),
+        (HAVEN.replace("2026-12-1", "2026-12-0"), "from 06 Dec 2026"),
+        (HAVEN.replace("2026-12-1", "2027-12-1"), "from 16 Dec 2027"),
+        ("date,tenor_days,rate\n2026-12-16,30,0.0454", "no rate for 92 days"),
+    ],
+)
+def test_without_haven_it_says_so_and_uses_treasury(monkeypatch, haven, why):
+    december(monkeypatch, haven=haven)
+    result, _ = run(monkeypatch, AUTO)
+    assert result.exit_code == 0, result.output
+    assert "WARNING: not using Haven" in result.output and why in result.output
+    assert "Limit: -988.55 = 4.67% APR" in result.output
+
+
+@pytest.mark.parametrize(
+    "treasury", [OSError("down"), CSV.replace("12/1", "11/1"), CSV.splitlines()[0]]
+)
+def test_haven_is_not_trusted_without_the_check(monkeypatch, treasury):
+    december(monkeypatch, treasury=treasury)
+    result, ib = run(monkeypatch, AUTO + "--execute")
+    assert result.exit_code == 1 and "could not be checked" in result.output
+    assert not ib.prices
+
+
+def test_no_source_at_all(monkeypatch):
+    december(monkeypatch, haven=OSError("down"), treasury=OSError("down"))
+    result, _ = run(monkeypatch, AUTO)
+    assert result.exit_code == 1 and "Use --rate or --limit" in result.output
+
+
+def test_treasury_only_does_not_ask_haven(monkeypatch):
+    december(monkeypatch, haven=AssertionError("asked Haven"))
+    result, _ = run(monkeypatch, AUTO + "--source treasury")
+    assert result.exit_code == 0 and "Haven" not in result.output
+
+
+def test_rates_survive_a_long_weekend_but_not_a_week(monkeypatch):
+    for day, ok in ((21, True), (22, False)):
+        december(monkeypatch, day=date(2026, 12, day))
+        assert (run(monkeypatch, AUTO)[0].exit_code == 0) is ok
+
+
+# -- strikes ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "args, strikes, boxes, owed",
+    [
+        ("-a 100000", "7000/8000", 1, "100,000.00"),
+        ("-a 200000", "7000/8000", 2, "200,000.00"),
+        ("-a 200000 -q 2", "7000/8000", 4, "400,000.00"),
+        ("-a 200000 --pair 6000/8000", "6000/8000", 1, "200,000.00"),
+        ("-a 50000", "6700/7200", 1, "50,000.00"),
+        ("-a 50000 --pair 6500/7000", "6500/7000", 1, "50,000.00"),
+        ("-a 100000 --es", "5900/7900", 1, "100,000.00"),
+        ("-a 100000 --s1 6500", "6500/7500", 1, "100,000.00"),
+    ],
+)
+def test_automatic_strikes(monkeypatch, args, strikes, boxes, owed):
+    monkeypatch.setattr(box, "get_last", lambda *_: 6929.5)
+    args += " -e 20270115 -r 4.8 --short --execute"
+    result, ib = run(monkeypatch, args)
+    assert result.exit_code == 0, result.output
+    assert f"\n{boxes} x " in result.output and f" {strikes} box" in result.output
+    assert f"repay {owed}" in result.output
+    assert ib.orders[0].totalQuantity == boxes
 
 
 # -- orders ----------------------------------------------------------------
@@ -442,8 +594,13 @@ def test_summary_without_offset_shows_one_price(monkeypatch):
         ("--s1 6500 --s2 7000 -l 496", "--expiry"),
         ("-a 50000 -m 2 -r 5 --offset 1 --rate-offset 0.2", "not both"),
         ("-a 50000 -m 2 -r 5 --rate-offset 25", "0<=x<=1"),
-        ("-a 50000 -m 2 -r 5 --premium 0.3", "--premium is only"),
-        ("-a 50000 -m 2 -l 496 --premium 0.3", "--premium is only"),
+        ("-a 50000 -m 2 -r 5 --premium 0.3", "are for the automatic rate"),
+        ("-a 50000 -m 2 -r 5 --source haven", "are for the automatic rate"),
+        ("-a 150000 -m 2 -r 5 --pair 7000/8000", "multiple of 100000"),
+        ("-a 100000 -m 2 -r 5 --pair 8000/7000", "must look like"),
+        ("-a 100000 -m 2 -r 5 --pair 7000/8000 --es", "needs --amount"),
+        ("--s1 7000 --s2 8000 -m 2 -r 5 --pair 7000/8000", "needs --amount"),
+        ("-a 50000 -m 2 -l 496 --premium 0.3", "are for the automatic rate"),
         ("-a 50000 -m 2 --premium 30", "-1<=x<=5"),
         ("-a 50000 -m 2 -r 5 --step 0.003", "multiple of 0.01"),
         ("-a 50000 -m 2 -r 5 --step 0.01 --es", "multiple of 0.05"),
