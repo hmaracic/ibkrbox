@@ -1,227 +1,371 @@
-from datetime import datetime
-import sys
-import argparse
-import pickle
-import pandas as pd
-from ib_insync import *
-import platform
-import numpy as np
+"""Build, price and (optionally) send a box spread to Interactive Brokers.
+
+A box is always sent as a BUY of a four-leg combo:
+  * lending  -> positive price (you pay it),
+  * borrowing -> negative price (you receive it).
+So "a higher signed price" always means "a worse price for you".
+"""
+
+import csv
+import io
 import math
-import tempfile
-from pathlib import Path
+import re
+import urllib.request
+from datetime import date, datetime
+from decimal import ROUND_FLOOR, Decimal
+from zoneinfo import ZoneInfo
+
+from ib_async import (
+    IB,
+    ComboLeg,
+    Contract,
+    Future,
+    FuturesOption,
+    Index,
+    LimitOrder,
+    Option,
+)
+
+MIN_TICK = Decimal("0.05")
+# Seconds to wait for TWS to confirm a cancel.
+CANCEL_TIMEOUT = 30
+# Safety limits, in percent per year.
+MAX_RATE = 15.0
+MAX_RATE_SLIPPAGE = 1.0
+MAX_OFFSET_FRACTION = Decimal("0.05")
+TREASURY_SPREAD = 0.30
+
+TREASURY_URL = (
+    "https://home.treasury.gov/resource-center/data-chart-center/interest-rates/"
+    "daily-treasury-rates.csv/all/{month}?type=daily_treasury_yield_curve"
+    "&field_tdr_date_value_month={month}&page&_format=csv"
+)
+
+
+class BoxError(Exception):
+    """A problem the user can act on."""
+
+
+# --------------------------------------------------------------------------
+# Dates, rates and prices
+# --------------------------------------------------------------------------
+
+
+def today():
+    """Today's date where the options trade, not where this computer is."""
+    return datetime.now(ZoneInfo("America/New_York")).date()
+
+
+def parse_expiry(expiry):
+    try:
+        return datetime.strptime(expiry, "%Y%m%d").date()
+    except ValueError:
+        raise BoxError(f"expiry must look like 20270319, got {expiry!r}") from None
+
+
+def days_to(expiry, start=None):
+    """Whole calendar days from the trade date to expiry."""
+    days = (parse_expiry(expiry) - (start or today())).days
+    if days < 1:
+        raise BoxError(f"expiry {expiry} is not in the future")
+    return days
+
+
+def price_from_rate(rate, width, days):
+    """Box price for an annually compounded rate in percent (EU APR, act/365)."""
+    return float(width) / (1 + rate / 100.0) ** (days / 365)
+
+
+def rate_from_price(price, width, days):
+    """Annually compounded rate in percent. The inverse of price_from_rate."""
+    return ((float(width) / abs(float(price))) ** (365 / days) - 1) * 100
+
+
+def simple_rate_from_price(price, width, days):
+    """Simple (non-compounded) rate in percent, act/365."""
+    return (float(width) / abs(float(price)) - 1) * 365 / days * 100
+
+
+def floor_to_tick(price):
+    """Round a signed price to a tick, never to one worse than asked for."""
+    ticks = (Decimal(str(price)) / MIN_TICK).to_integral_value(ROUND_FLOOR)
+    return ticks * MIN_TICK
+
+
+def price_ladder(limit, offset=None):
+    """Signed prices to try, from `limit` to at most `limit + offset`."""
+    start = floor_to_tick(limit)
+    offset = Decimal(str(offset or 0))
+    if offset < 0:
+        raise BoxError("--offset must be positive: it is how far to give way")
+    if offset > abs(start) * MAX_OFFSET_FRACTION:
+        raise BoxError("--offset must be less than 5% of the limit price")
+    steps = int(offset // MIN_TICK)
+    return [start + i * MIN_TICK for i in range(steps + 1)]
+
+
+def check_prices(prices, width, days):
+    """Refuse prices that are almost certainly a mistake."""
+    for price in (prices[0], prices[-1]):
+        if not 0 < abs(price) < Decimal(str(width)):
+            raise BoxError(
+                f"price {abs(price)} must be between 0 and the strike width {width:g}"
+            )
+    rates = [rate_from_price(p, width, days) for p in (prices[0], prices[-1])]
+    if max(rates) > MAX_RATE:
+        raise BoxError(
+            f"price implies {max(rates):.1f}% a year, above the {MAX_RATE:g}% safety "
+            "limit. Check the limit price, strikes and expiry"
+        )
+    if abs(rates[1] - rates[0]) > MAX_RATE_SLIPPAGE:
+        raise BoxError(
+            f"--offset would move the rate from {rates[0]:.2f}% to {rates[1]:.2f}%, "
+            f"more than the {MAX_RATE_SLIPPAGE:g} point safety limit. Use a smaller "
+            "offset"
+        )
+
+
+# --------------------------------------------------------------------------
+# Treasury rates
+# --------------------------------------------------------------------------
+
+
+def parse_treasury_csv(text):
+    """Newest row of Treasury's CSV as a sorted list of (days, percent).
+
+    Columns are found by name, so Treasury can add maturities."""
+    rows = list(csv.DictReader(io.StringIO(text)))
+    if not rows:
+        return []
+    newest = max(rows, key=lambda r: datetime.strptime(r["Date"], "%m/%d/%Y"))
+    curve = []
+    for name, value in newest.items():
+        found = re.fullmatch(r"([\d.]+)\s*(Mo|Month|Yr|Year)s?", (name or "").strip())
+        if found and value:
+            unit = 365 / 12 if found[2].startswith("Mo") else 365
+            curve.append((float(found[1]) * unit, float(value)))
+    return sorted(curve)
+
+
+def download_treasury(month):
+    request = urllib.request.Request(
+        TREASURY_URL.format(month=month), headers={"User-Agent": "ibkrbox"}
+    )
+    with urllib.request.urlopen(request, timeout=20) as response:
+        return response.read().decode("utf-8-sig")
+
+
+def interpolate(curve, days):
+    if days <= curve[0][0]:
+        return curve[0][1]
+    for (d0, r0), (d1, r1) in zip(curve, curve[1:]):
+        if days <= d1:
+            return r0 + (r1 - r0) * (days - d0) / (d1 - d0)
+    return curve[-1][1]
+
+
+def get_rate(days):
+    """Treasury yield for this many days, in percent."""
+    now = today()
+    previous = date(now.year - (now.month == 1), (now.month - 2) % 12 + 1, 1)
+    try:
+        # Early in a month the new file can still be empty.
+        for day in (now, previous):
+            curve = parse_treasury_csv(download_treasury(day.strftime("%Y%m")))
+            if curve:
+                return interpolate(curve, days)
+    except (OSError, ValueError, KeyError) as error:
+        raise BoxError(
+            f"could not read Treasury rates ({error}). Use --rate or --limit"
+        ) from error
+    raise BoxError("Treasury published no rates. Use --rate or --limit")
+
+
+# --------------------------------------------------------------------------
+# Interactive Brokers: lookups
+# --------------------------------------------------------------------------
+
 
 def get_ib(ip, port, acc=""):
     ib = IB()
-    ib.connect(ip, port, clientId=19, timeout=20, account=acc)
+    try:
+        ib.connect(ip, port, clientId=19, timeout=20, account=acc)
+    except (OSError, TimeoutError) as error:
+        raise BoxError(
+            f"could not connect to TWS/Gateway at {ip}:{port} "
+            f"({error or type(error).__name__}). Check that it is version 10.50.1 or "
+            "later, that the API is enabled, and that this computer is in its "
+            "Trusted IPs"
+        ) from error
     return ib
 
-def get_last(ib, con, dur="3600 S", bar="1 min", rth = False):
+
+def get_last(ib, con, dur="3600 S", bar="1 min"):
     ib.reqMarketDataType(3)
-    try:
-        bars = ib.reqHistoricalData(
-            con,
-            endDateTime="",
-            durationStr=dur,
-            barSizeSetting=bar,
-            whatToShow="TRADES",
-            useRTH=rth,
-        )
-    except:
-        bars = []
-    if len(bars) == 0:
-        last = math.nan
-        if "D" not in dur:
-            last = get_last(ib, con, dur="4 D", bar="1 day")
-        return last
-    return bars[-1].close
-
-def box_trade(
-    ib,
-    expiry,
-    strike1,
-    strike2,
-    limit,
-    quantity=1,
-    short=False,
-    is_future=False,
-    show=True,
-    acc = "",
-    timeout = 10,
-    max=None
-):
-    assert strike1 < strike2, "incorrect strikes"
-    sym = "ES" if is_future else "SPX"
-    exchange = "CME" if is_future else "SMART"
-    mul = 50 if is_future else 100
-
-    if not short:
-        boxorder = ["BUY", "SELL", "SELL", "BUY"]
-        assert limit > 0.0
-        assert max >= limit
-    else:
-        boxorder = ["SELL", "BUY", "BUY", "SELL"]
-        assert limit < 0.0
-        assert max >= limit
-
-    boxspread = [
-        FuturesOption(sym, expiry, S, T, exchange=exchange, tradingClass="EW")
-        if is_future
-        else Option(sym, expiry, S, T, exchange=exchange, tradingClass="SPX")
-        for S in (strike1, strike2)
-        for T in ("C", "P")
-    ]
-    boxspread = ib.qualifyContracts(*boxspread)
-
-    legs = [
-        ComboLeg(conId=x[0].conId, ratio=1, action=x[1], exchange=exchange)
-        for x in zip(boxspread, boxorder)
-    ]
-    bag = Contract(
-        symbol=sym, secType="BAG", exchange=exchange, currency="USD", comboLegs=legs
+    bars = ib.reqHistoricalData(
+        con,
+        endDateTime="",
+        durationStr=dur,
+        barSizeSetting=bar,
+        whatToShow="TRADES",
+        useRTH=False,
     )
-    _df = util.df(boxspread)[
-        ["symbol", "strike", "right", "lastTradeDateOrContractMonth"]
-    ]
-    _df.loc[:, "action"] = util.df(bag.comboLegs)["action"]
-    print(f"\nBox Legs:\n{_df}")
-    if not short:
-        print(
-            f"Lend {quantity*int(limit*mul)} today, receive {quantity*(strike2-strike1)*mul} on {expiry}"
-        )
-    else:
-        print(
-            f"Borrow {abs(quantity*int(limit*mul))} today, repay {quantity*(strike2-strike1)*mul} on {expiry}"
-        )
-    if show:
-        return None
-
-    trade = None
-    mintick = .05
-    for limit in np.arange(limit, max+mintick, mintick):
-        if quantity == 0: break
-        print(f'placing limit order for {quantity} at {limit:.2f}. Waiting for {timeout}s...')
-        trade = ib.placeOrder(bag, LimitOrder("BUY", quantity, limit, account=acc))
-        try:
-            ib.sleep(timeout)
-        except:
-            ib.cancelOrder(trade.order)
-            return None
-        if trade.filled() != 0:
-            print(f'order filled for {trade.filled()} at {trade.orderStatus.avgFillPrice:.2f}')
-        if trade.filled() != quantity:
-            print(f'cancelling unfilled order, remaining quantity {quantity}')
-            ib.cancelOrder(trade.order)
-            ib.sleep(3)
-        else:
-            break
-        quantity -= trade.filled()
-    return trade
+    if bars:
+        return float(bars[-1].close)
+    if "D" not in dur:
+        return get_last(ib, con, dur="4 D", bar="1 day")
+    return math.nan
 
 
-def get_rate(expiry, show=True):
-    days = (datetime.strptime(expiry, "%Y%m%d") - datetime.now()).days
-    # pull rates from treasury
-    assert days < 7 * 365
-    dt = datetime.now().strftime("%Y%m%d")
-    tmpf = (
-        Path("/tmp" if platform.system() == "Darwin" else tempfile.gettempdir())
-        / f"{dt}.rates"
-    )
-    try:
-        rates_ = pd.read_pickle(tmpf)
-        rates = list(rates_.iloc[0])[1:11]
-    except:
-        rates = None
-    if not rates:
-        url_ = f'https://home.treasury.gov/resource-center/data-chart-center/interest-rates/daily-treasury-rates.csv/all/{datetime.now().strftime("%Y%m")}?type=daily_treasury_yield_curve&field_tdr_date_value_month={datetime.now().strftime("%Y%m")}&page&_format=csv'
-        # print(url_)
-        rates_ = pd.read_csv(url_)
-        assert list(rates_.columns)[1:11] == [
-            "1 Mo",
-            "2 Mo",
-            "3 Mo",
-            "4 Mo",
-            "6 Mo",
-            "1 Yr",
-            "2 Yr",
-            "3 Yr",
-            "5 Yr",
-            "7 Yr",
-        ], "problem with treasury rates site, pass rate or limit price manually"
-        rates = list(rates_.iloc[0])[1:11]
-        rates_.to_pickle(tmpf)
-    assert rates != None, "problem with rate calculation, pass rate or limit manually"
-    rate = rates[
-        [
-            n
-            for n, i in enumerate(
-                [30, 60, 90, 120, 180, 365 * 1, 365 * 2, 365 * 3, 365 * 5, 365 * 7]
-            )
-            if i > days
-        ][0]
-    ]
-    if show:
-        print(f"selected treasury rate: {rate}\n{rates_}")
-    return rate
-
-
-def get_expiry_es(ib, months):
-    exp = [
-        x.realExpirationDate
-        for x in ib.reqContractDetails(Future("ES", exchange="CME"))
-    ]
-    exp.sort()
-    exp = exp[: int(months / 3) + 2]
-    for i in exp:
-        spx = Future("ES", i, "CME")
-        spx = ib.qualifyContracts(spx)[0]
-        chains = ib.reqSecDefOptParams(spx.symbol, "CME", spx.secType, spx.conId)
-        chain = next(c for c in chains if c.exchange == "CME")
-        exps = [x.expirations for x in chains if x.tradingClass == "EW"][0]
-        if months < 1:
-            return exps[0]
-        for j in exps:
-            if (datetime.strptime(j, "%Y%m%d") - datetime.now()).days >= months * 30:
-                return j
-    assert False, "expiry not found"
+def qualify_spx(ib):
+    spx = ib.qualifyContracts(Index("SPX", "CBOE"))[0]
+    if spx is None:
+        raise BoxError("IBKR did not recognise the SPX index")
+    return spx
 
 
 def get_expiry(ib, months):
-    spx = ib.qualifyContracts(Index("SPX", "CBOE"))[0]
-    chain = next(
-        c
-        for c in ib.reqSecDefOptParams(spx.symbol, "", spx.secType, spx.conId)
-        if c.tradingClass == "SPX" and c.exchange == "SMART"
-    )
-    expdays = [
-        abs(months * 30 - (datetime.strptime(exp, "%Y%m%d") - datetime.now()).days)
-        for exp in chain.expirations
-    ]
-    _, idx = min((v, i) for i, v in enumerate(expdays))
-    return chain.expirations[idx]
+    """The monthly SPX expiry closest to this many months away."""
+    spx = qualify_spx(ib)
+    chains = ib.reqSecDefOptParams(spx.symbol, "", spx.secType, spx.conId)
+    for chain in chains:
+        if chain.tradingClass == "SPX" and chain.exchange == "SMART":
+            future = [e for e in chain.expirations if parse_expiry(e) > today()]
+            if future:
+                return min(future, key=lambda e: abs(months * 30 - days_to(e)))
+    raise BoxError("no SPX expiry found, pass one with --expiry")
 
 
-def get_strikes(ib, amount, is_futures):
-    spx = ib.qualifyContracts(Index("SPX", "CBOE"))[0]
-    price = get_last(ib, spx)
-    print(f"SPX last close: {price}")
-    assert not util.isNan(price) and price > 100, "invalid SPX market price"
-    spread = int(amount / (50.0 if is_futures else 100.0))
-    assert spread % 10 == 0, "use amount in 1000s"
+def get_expiry_es(ib, months):
+    details = ib.reqContractDetails(Future("ES", exchange="CME"))
+    futures = sorted(d.realExpirationDate for d in details)
+    for expiry in futures[: int(months / 3) + 2]:
+        es = ib.qualifyContracts(Future("ES", expiry, "CME"))[0]
+        if es is None:
+            continue
+        chains = ib.reqSecDefOptParams(es.symbol, "CME", es.secType, es.conId)
+        for chain in chains:
+            if chain.tradingClass != "EW":
+                continue
+            for candidate in sorted(chain.expirations):
+                if (parse_expiry(candidate) - today()).days >= max(1, months * 30):
+                    return candidate
+    raise BoxError("no ES expiry found, pass one with --expiry")
+
+
+def width_from_amount(amount, is_future=False):
+    """Distance between the strikes for a box that repays `amount`."""
+    width = amount / (50 if is_future else 100)
+    if width <= 0 or width % 10:
+        raise BoxError(
+            f"--amount must be a multiple of {500 if is_future else 1000}"
+        )
+    return int(width)
+
+
+def get_strikes(ib, amount, is_future=False):
+    price = get_last(ib, qualify_spx(ib))
+    print(f"SPX last price: {price:.2f}")
+    if math.isnan(price) or price < 100:
+        raise BoxError("no SPX price available, pass --s1 and --s2")
+    width = width_from_amount(amount, is_future)
     strike = int(price / 100) * 100
-    if spread <= 200:
-        return strike, strike + spread
-    else:
-        rem = spread % 200
-        remhalf = (spread - rem) / 2
-        return strike - remhalf, strike + remhalf + rem
+    if width <= 200:
+        return strike, strike + width
+    rest = width % 200
+    half = (width - rest) // 2
+    return strike - half, strike + half + rest
 
 
-def get_limit(expiry, rate, s1, s2, is_future=False):
-    days = (datetime.strptime(expiry, "%Y%m%d") - datetime.now()).days
-    if not rate:
-        rate = get_rate(expiry) + 0.30
-    limit = (s2 - s1) / (1 + rate / 100.0) ** (days / 365)
-    mintick = 0.05
-    limit = mintick * round(limit / mintick)
-    return limit
+# --------------------------------------------------------------------------
+# Interactive Brokers: the box itself
+# --------------------------------------------------------------------------
+
+
+def build_box(ib, expiry, strike1, strike2, short=False, is_future=False):
+    """The combo contract, and its legs as (action, option) pairs."""
+    symbol = "ES" if is_future else "SPX"
+    exchange = "CME" if is_future else "SMART"
+    # in the order K1 call, K1 put, K2 call, K2 put
+    actions = ["BUY", "SELL", "SELL", "BUY"]
+    if short:
+        actions = ["SELL", "BUY", "BUY", "SELL"]
+
+    kind, trading_class = (FuturesOption, "EW") if is_future else (Option, "SPX")
+    wanted = [
+        kind(symbol, expiry, float(k), right, exchange, tradingClass=trading_class)
+        for k in (strike1, strike2)
+        for right in ("C", "P")
+    ]
+    options = ib.qualifyContracts(*wanted)
+    missing = [f"{w.strike:g}{w.right}" for w, o in zip(wanted, options) if not o]
+    if missing or len(options) != 4:
+        raise BoxError(
+            f"IBKR lists no {symbol} {trading_class} option for {expiry} "
+            f"{', '.join(missing)}. Check the expiry and strikes"
+        )
+    legs = [
+        ComboLeg(conId=o.conId, ratio=1, action=a, exchange=exchange)
+        for o, a in zip(options, actions)
+    ]
+    bag = Contract(
+        symbol=symbol,
+        secType="BAG",
+        exchange=exchange,
+        currency="USD",
+        comboLegs=legs,
+    )
+    return bag, list(zip(actions, options))
+
+
+def filled_quantity(trade):
+    return max(trade.filled(), trade.orderStatus.filled or Decimal(0))
+
+
+def wait_for_end(ib, trade, seconds):
+    """Wait until the order has ended. False if it is still open."""
+    waited = 0.0
+    while not trade.isDone():
+        if trade.isUncertain() or waited >= seconds:
+            return False
+        ib.sleep(0.5)
+        waited += 0.5
+    return True
+
+
+def cancel_and_confirm(ib, trade):
+    """Cancel, and do not return until TWS says the order has ended."""
+    try:
+        ib.cancelOrder(trade.order)
+        if wait_for_end(ib, trade, CANCEL_TIMEOUT):
+            ib.sleep(1)  # let a last-moment fill arrive
+            return
+    except ConnectionError:
+        pass
+    raise BoxError(
+        "TWS did not confirm that the order was cancelled. IT MAY STILL BE LIVE: "
+        "check it in TWS before placing another one. Filled so far, as far as "
+        f"known: {filled_quantity(trade):g} of {trade.order.totalQuantity:g}"
+    )
+
+
+def work_order(ib, bag, prices, quantity, acc="", timeout=20, describe=str):
+    """Send one order and walk its price along `prices` until it fills.
+
+    The same order is modified at each step. Cancelling and sending a new one
+    could fill both."""
+    order = LimitOrder("BUY", quantity, prices[0], account=acc, tif="DAY")
+    trade = None
+    try:
+        for price in prices:
+            order.lmtPrice = price
+            print(f"limit {describe(price)}, waiting {timeout}s...")
+            trade = ib.placeOrder(bag, order)
+            if wait_for_end(ib, trade, timeout) or trade.isUncertain():
+                break
+    finally:
+        # also runs on Ctrl-C
+        if trade is not None and not trade.isDone():
+            print("not completely filled, cancelling the rest...")
+            cancel_and_confirm(ib, trade)
+    return trade
